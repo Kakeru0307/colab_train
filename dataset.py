@@ -34,6 +34,7 @@ class PatchPairDataset(Dataset):
         require_section_cond: bool = False,
         require_groove_cond: bool = False,
         cache: bool = False,
+        load_velocity: bool = False,
     ):
         self.input_dir = Path(input_dir)
         self.target_dir = Path(target_dir) if target_dir else self.input_dir
@@ -41,15 +42,16 @@ class PatchPairDataset(Dataset):
         self.section_cond = bool(section_cond or require_section_cond)
         self.require_section_cond = require_section_cond
         self.require_groove_cond = require_groove_cond
+        self.load_velocity = bool(load_velocity)
         self.files = sorted(self.input_dir.rglob("*_tonal.npy"))
         if not self.files:
             raise FileNotFoundError(f"パッチが見つかりません: {self.input_dir}")
 
-        self._cache: list[tuple[torch.Tensor, torch.Tensor]] | None = None
+        self._cache: list[tuple] | None = None
         if cache:
             n = len(self.files)
             print(f"[dataset] キャッシュ構築中 ({n} 件)…", flush=True)
-            cached: list[tuple[torch.Tensor, torch.Tensor]] = []
+            cached: list[tuple] = []
             step = max(1, n // 20)
             for i in range(n):
                 cached.append(self._load(i))
@@ -59,7 +61,8 @@ class PatchPairDataset(Dataset):
             print("[dataset] キャッシュ完了", flush=True)
         else:
             print(
-                f"[dataset] cache=OFF（都度ロード） files={len(self.files)}",
+                f"[dataset] cache=OFF（都度ロード） files={len(self.files)}"
+                f" load_velocity={self.load_velocity}",
                 flush=True,
             )
 
@@ -153,7 +156,35 @@ class PatchPairDataset(Dataset):
         gid = int(np.asarray(np.load(groove_path)).reshape(-1)[0])
         return make_groove_onehot_map(gid, height=height, width=width, n_types=n)
 
-    def _load(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+    def _load_velocity(
+        self,
+        target_path: Path,
+        height: int,
+        width: int,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """target 横の ``*_vel.npy`` → (vel[1,H,W], mask[1,H,W])。無ければゼロ。"""
+        vel_path = target_path.with_name(
+            target_path.name.replace("_tonal.npy", "_vel.npy")
+        )
+        if not vel_path.is_file():
+            z = np.zeros((1, height, width), dtype=np.float32)
+            return z, z.copy()
+        arr = np.asarray(np.load(vel_path), dtype=np.float32)
+        if arr.ndim == 2:
+            vel = arr.reshape(1, height, width)
+        elif arr.ndim == 3 and arr.shape[0] == 1:
+            vel = arr
+        else:
+            raise ValueError(f"vel shape mismatch: {vel_path} {arr.shape}")
+        if vel.shape[-2:] != (height, width):
+            raise ValueError(
+                f"vel spatial mismatch: {vel_path} {vel.shape} != {(1, height, width)}"
+            )
+        # 有効セル: vel>0（onset 焼き込み想定）。SynthTab にはファイル自体が無い。
+        mask = (vel > 0).astype(np.float32)
+        return vel, mask
+
+    def _load(self, idx: int) -> tuple:
         input_path = self.files[idx]
         rel_path = input_path.relative_to(self.input_dir)
         target_path = self.target_dir / rel_path
@@ -185,12 +216,23 @@ class PatchPairDataset(Dataset):
                 channels.append(section)
         model_in = np.concatenate(channels, axis=0)
 
-        return (
+        base = (
             torch.from_numpy(model_in),
             torch.from_numpy(target_arr.astype(np.float32)),
         )
+        if not self.load_velocity:
+            return base
+        vel, mask = self._load_velocity(
+            target_path, target_arr.shape[1], target_arr.shape[2]
+        )
+        return (
+            base[0],
+            base[1],
+            torch.from_numpy(vel),
+            torch.from_numpy(mask),
+        )
 
-    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+    def __getitem__(self, idx: int) -> tuple:
         if self._cache is not None:
             return self._cache[idx]
         return self._load(idx)

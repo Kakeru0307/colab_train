@@ -17,7 +17,7 @@ from pathlib import Path
 
 import muspy
 
-from lead_data.chord_estimate import estimate_chords_per_bar, estimate_key_from_notes
+from lead_data.chorder_chords import bar_chords_from_music
 from lead_data.midi_windows import (
     iter_bar_windows,
     music_bpm,
@@ -29,7 +29,7 @@ from lead_data.midi_windows import (
 from lead_data.quality import DEFAULT_MIN_ONSETS, sharpen_lead_notes
 from lead_data.skeleton import build_skeleton_from_bar_chords
 from lead_data.write_pairs import save_lead_pair_song
-from makeData.constants import DEFAULT_BARS
+from makeData.constants import DEFAULT_BARS, KEY_TO_SEMITONE
 
 # ファイル名にこれらが含まれる場合は除外（短い練習フレーズ・曲の一部）
 _DEFAULT_EXCLUDE_KEYWORDS: tuple[str, ...] = ("lick", "intro", "exercise", "lesson")
@@ -129,10 +129,11 @@ def import_synthtab(
             if len(win) < min_onsets:
                 stats["skipped_quality"] += 1
                 continue
-            key = estimate_key_from_notes(win)
-            chords = estimate_chords_per_bar(win, bars=window_bars, key=key)
             try:
                 target = notes_to_music(win, bars=window_bars, bpm=bpm)
+                chords, key, _degrees = bar_chords_from_music(
+                    target, bars=window_bars, notes=win
+                )
                 inp = build_skeleton_from_bar_chords(chords, bpm=bpm)
             except Exception as exc:
                 print(f"[synthtab] build fail {tag}@{start_bar}: {exc}")
@@ -146,6 +147,7 @@ def import_synthtab(
                 bpm=bpm,
                 min_onsets=min_onsets,
                 zero_power_mask=True,
+                key_pc=int(KEY_TO_SEMITONE.get(key, 0)),
             )
             if n == 0:
                 stats["skipped_quality"] += 1

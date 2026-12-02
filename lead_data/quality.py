@@ -38,28 +38,30 @@ class LeadQualityParams:
 
 
 def sharpen_lead_notes(
-    notes: list[tuple[int, int, int]],
+    notes: list[tuple],
     *,
     max_duration_ticks: int = DEFAULT_MAX_NOTE_DURATION_TICKS,
-) -> list[tuple[int, int, int]]:
+) -> list[tuple]:
     """同ピッチの重なりを切り、長すぎる sustain を短くする。
 
-    戻り値: (onset, duration, pitch) の昇順リスト。
+    戻り値: (onset, duration, pitch[, velocity]) の昇順リスト。
     """
     if not notes:
         return []
 
-    by_pitch: dict[int, list[tuple[int, int]]] = {}
-    for onset, duration, pitch in notes:
-        by_pitch.setdefault(int(pitch), []).append(
-            (int(onset), max(1, int(duration)))
+    by_pitch: dict[int, list[tuple[int, int, int]]] = {}
+    for note in notes:
+        onset, duration, pitch = int(note[0]), int(note[1]), int(note[2])
+        vel = int(note[3]) if len(note) > 3 else 80
+        by_pitch.setdefault(pitch, []).append(
+            (onset, max(1, duration), vel)
         )
 
-    cleaned: list[tuple[int, int, int]] = []
+    cleaned: list[tuple] = []
     max_dur = max(1, int(max_duration_ticks))
     for pitch, events in by_pitch.items():
         events.sort(key=lambda x: x[0])
-        for i, (onset, duration) in enumerate(events):
+        for i, (onset, duration, vel) in enumerate(events):
             duration = min(duration, max_dur)
             end = onset + duration
             if i + 1 < len(events):
@@ -69,7 +71,7 @@ def sharpen_lead_notes(
                     continue
                 end = min(end, next_on)
             duration = max(1, end - onset)
-            cleaned.append((onset, duration, pitch))
+            cleaned.append((onset, duration, pitch, vel))
 
     cleaned.sort(key=lambda x: (x[0], x[2]))
     return cleaned

@@ -215,6 +215,7 @@ def import_guitarset(
                 bpm=bpm,
                 min_onsets=min_onsets,
                 zero_power_mask=True,
+                save_velocity=True,
             )
             song_patches += n
         if song_patches > 0:

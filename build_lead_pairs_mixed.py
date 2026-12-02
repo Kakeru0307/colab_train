@@ -58,7 +58,7 @@ def main() -> None:
         help="ファイル名キーワード除外を無効化（選別済み zip 向け）",
     )
     p.add_argument("--animetab-max-files", type=int, default=None)
-    p.add_argument("--gaps-top-k", type=int, default=100, help="GAPS arp スコア上位何本を使うか")
+    p.add_argument("--gaps-top-k", type=int, default=60, help="GAPS arp スコア上位何本を使うか")
     p.add_argument("--gaps-min-score", type=float, default=None)
     p.add_argument(
         "--gaps-pick-tsv",

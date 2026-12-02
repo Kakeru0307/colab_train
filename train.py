@@ -19,6 +19,104 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 GUITAR_CATEGORY = GUITAR_PROGRAM // 8
 
 
+def interval_leap_loss(
+    outputs: torch.Tensor,
+    targets: torch.Tensor,
+    *,
+    category: int = GUITAR_CATEGORY,
+) -> torch.Tensor:
+    """連続 onset イベント間の |Δpitch| を target に近づける。
+
+    隣接 tick ではなく、target 上で onset がある時刻だけを時系列として並べ、
+    その隣接イベント間の跳躍を比較する（sparse onset でも勾配が流れる）。
+    outputs/targets: (B, C, T, P) 正規化ピアノロール。
+    """
+    pred = outputs[:, category]  # (B,T,P)
+    tgt = targets[:, category]
+    b, t, p = pred.shape
+    if t < 2:
+        return pred.new_zeros(())
+    pitch_idx = torch.arange(p, device=outputs.device, dtype=pred.dtype).view(1, 1, p)
+    # normalized onset ≈ 0.5; sustain ≈ 1.0
+    tgt_onset = ((tgt >= 0.25) & (tgt < 0.75)).float()
+    has = tgt_onset.sum(dim=-1) > 0  # (B,T)
+    tgt_mass = tgt_onset.sum(dim=-1).clamp_min(1e-6)
+    tgt_pitch = (tgt_onset * pitch_idx).sum(dim=-1) / tgt_mass
+    pred_w = torch.softmax(pred * 8.0, dim=-1)
+    pred_pitch = (pred_w * pitch_idx).sum(dim=-1)
+
+    total = pred.new_zeros(())
+    count = 0
+    for bi in range(b):
+        idx = torch.nonzero(has[bi], as_tuple=False).squeeze(-1)
+        if idx.numel() < 2:
+            continue
+        tp = tgt_pitch[bi, idx]
+        pp = pred_pitch[bi, idx]
+        d_tgt = (tp[1:] - tp[:-1]).abs()
+        d_pred = (pp[1:] - pp[:-1]).abs()
+        total = total + (d_pred - d_tgt).pow(2).sum()
+        count += int(d_tgt.numel())
+    if count == 0:
+        return pred.new_zeros(())
+    return total / float(count)
+
+
+def velocity_masked_l1(
+    vel_pred: torch.Tensor,
+    vel_tgt: torch.Tensor,
+    vel_mask: torch.Tensor,
+) -> torch.Tensor:
+    """GS/EGDB など vel 教師があるセルだけ L1。mask 全ゼロなら 0。
+
+    vel_pred/tgt/mask: (B, 1, T, P) または broadcast 可。mask∈{0,1}。
+    """
+    weight = vel_mask.float()
+    denom = weight.sum().clamp_min(1.0)
+    return (weight * (vel_pred - vel_tgt).abs()).sum() / denom
+
+
+def onset_duration_targets_from_pianoroll(
+    targets: torch.Tensor,
+    *,
+    max_dur_ticks: int = 32,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """正規化ピアノロールから発音・長さ教師を作る。
+
+    targets: (B, C, T, P) — onset≈0.5 / sustain≈1.0 / 無音=0
+    戻り値:
+      onset_tgt (B,1,T,P)  … いずれかの ch で onset
+      dur_tgt   (B,1,T,P)  … onset セルに長さ/max_dur（他は0）
+      onset_mask(B,1,T,P)  … onset セル=1
+    """
+    from model import DUR_HEAD_MAX_TICKS
+
+    max_d = int(max_dur_ticks) if max_dur_ticks > 0 else int(DUR_HEAD_MAX_TICKS)
+    onset_any = (targets == 0.5).any(dim=1)  # (B,T,P)
+    active_any = (targets > 0).any(dim=1)
+    bsz, t_len, _p = onset_any.shape
+    dur = targets.new_zeros(onset_any.shape)
+    # 時間方向だけ走査（pitch はバッチ）
+    for t in range(t_len):
+        on = onset_any[:, t]
+        if not bool(on.any()):
+            continue
+        length = torch.ones((bsz, _p), device=targets.device, dtype=targets.dtype)
+        alive = on.clone()
+        for dt in range(1, max_d):
+            nt = t + dt
+            if nt >= t_len:
+                break
+            cont = active_any[:, nt] & ~onset_any[:, nt] & alive
+            if not bool(cont.any()):
+                break
+            length = length + cont.float()
+            alive = cont
+        dur[:, t] = torch.where(on, length.clamp(max=float(max_d)) / float(max_d), dur[:, t])
+    onset_tgt = onset_any.unsqueeze(1).float()
+    return onset_tgt, dur.unsqueeze(1), onset_tgt.clone()
+
+
 def weighted_mse_loss(
     outputs: torch.Tensor,
     targets: torch.Tensor,
@@ -128,6 +226,11 @@ def train(
     mask_ratio: float = 0.0,
     use_film: bool = False,
     aux_loss_weight: float = 0.0,
+    interval_loss_weight: float = 0.0,
+    vel_loss_weight: float = 0.0,
+    onset_head_loss_weight: float = 0.0,
+    dur_head_loss_weight: float = 0.0,
+    freeze_backbone: bool = False,
     use_amp: bool = False,
     cache_dataset: bool = False,
 ) -> None:
@@ -159,13 +262,20 @@ def train(
             require_section_cond=require_section_cond,
             require_groove_cond=require_groove_cond,
             cache=cache_dataset,
+            load_velocity=vel_loss_weight > 0,
         )
     print(f"学習パッチ数: {len(dataset)}")
-    sample_input, _ = dataset[0]
+    sample = dataset[0]
+    sample_input = sample[0]
     input_channels = int(sample_input.shape[0])
     print(f"入力チャンネル数: {input_channels}")
 
-    dataloader = get_dataloader(dataset, batch_size=batch_size, shuffle=True)
+    import sys as _sys
+
+    nw = 0 if _sys.platform == "win32" else 2
+    dataloader = get_dataloader(
+        dataset, batch_size=batch_size, shuffle=True, num_workers=nw
+    )
     if cvae:
         model = build_cvae(
             in_channels=input_channels,
@@ -193,12 +303,38 @@ def train(
                 f"resume 先に NaN 重みが含まれます（{nan_tensors} tensors）: {resume}\n"
                 "壊れた ckpt から継続しても直りません。--resume なしで新規学習してください。"
             )
-        model.load_state_dict(state)
+        missing, unexpected = model.load_state_dict(state, strict=False)
+        if missing:
+            print(f"再開: 欠落キー {len(missing)} 個（新規 head 等は初期値）")
+        if unexpected:
+            print(f"再開: 未使用キー {len(unexpected)} 個")
         prev_epochs = checkpoint.get("epochs", "?")
         print(f"再開: {resume} から重みを読み込み（前 epochs={prev_epochs}）")
-    optimizer = optim.AdamW(model.parameters(), lr=lr)
+
+    train_params = list(model.parameters())
+    if freeze_backbone:
+        # 既存 Stage2 本体は凍結。新規 head だけ短時間で足す。
+        head_names = ("onset_head", "dur_head", "vel_head")
+        for name, param in model.named_parameters():
+            param.requires_grad = any(name.startswith(h) for h in head_names)
+        train_params = [p for p in model.parameters() if p.requires_grad]
+        n_train = sum(p.numel() for p in train_params)
+        n_all = sum(p.numel() for p in model.parameters())
+        print(f"freeze_backbone: 学習パラメータ {n_train}/{n_all}")
+        if not train_params:
+            raise RuntimeError("freeze_backbone だが学習可能な head がありません")
+    optimizer = optim.AdamW(train_params, lr=lr)
 
     has_density_head = cvae and use_film and hasattr(model, "density_head")
+    has_vel_head = cvae and use_film and hasattr(model, "vel_head")
+    has_onset_head = cvae and use_film and hasattr(model, "onset_head")
+    has_dur_head = cvae and use_film and hasattr(model, "dur_head")
+    if vel_loss_weight > 0 and not has_vel_head:
+        print("警告: --vel-loss-weight>0 だが vel_head がありません（FiLM CVAE が必要）")
+    if onset_head_loss_weight > 0 and not has_onset_head:
+        print("警告: --onset-head-loss-weight>0 だが onset_head がありません")
+    if dur_head_loss_weight > 0 and not has_dur_head:
+        print("警告: --dur-head-loss-weight>0 だが dur_head がありません")
 
     for epoch in range(1, epochs + 1):
         model.train()
@@ -206,10 +342,24 @@ def train(
         total_recon = 0.0
         total_kl = 0.0
         total_aux = 0.0
+        total_interval = 0.0
+        total_vel = 0.0
+        total_onset_h = 0.0
+        total_dur_h = 0.0
         beta_t = kl_weight(epoch, beta=beta, anneal_epochs=kl_anneal_epochs)
-        for inputs, targets in dataloader:
+        n_batches = len(dataloader)
+        log_every = max(1, min(500, n_batches // 10))
+        for step, batch in enumerate(dataloader, start=1):
+            if len(batch) == 4:
+                inputs, targets, vel_tgt, vel_mask = batch
+            else:
+                inputs, targets = batch
+                vel_tgt = vel_mask = None
             inputs = inputs.to(device)
             targets = targets.to(device)
+            if vel_tgt is not None:
+                vel_tgt = vel_tgt.to(device)
+                vel_mask = vel_mask.to(device)
 
             optimizer.zero_grad(set_to_none=True)
             with autocast(enabled=use_amp):
@@ -243,38 +393,106 @@ def train(
                         onset_weight=onset_weight,
                         midbar_onset_bonus=midbar_onset_bonus,
                     )
+                if interval_loss_weight > 0:
+                    iloss = interval_leap_loss(outputs, targets)
+                    loss = loss + float(interval_loss_weight) * iloss
+                    total_interval += float(iloss.item())
+                if (
+                    vel_loss_weight > 0
+                    and has_vel_head
+                    and vel_tgt is not None
+                    and vel_mask is not None
+                ):
+                    vel_pred = model.vel_head(outputs)
+                    vloss = velocity_masked_l1(vel_pred, vel_tgt, vel_mask)
+                    loss = loss + float(vel_loss_weight) * vloss
+                    total_vel += float(vloss.item())
+                if (
+                    (onset_head_loss_weight > 0 or dur_head_loss_weight > 0)
+                    and has_onset_head
+                    and has_dur_head
+                ):
+                    onset_tgt, dur_tgt, onset_mask = onset_duration_targets_from_pianoroll(
+                        targets
+                    )
+                    if onset_head_loss_weight > 0:
+                        onset_pred = model.onset_head(outputs)
+                        # 疎な onset 向けに pos_weight 付き BCE
+                        pos = float(onset_tgt.sum().clamp_min(1.0))
+                        neg = float((1.0 - onset_tgt).sum().clamp_min(1.0))
+                        bce_pw = torch.tensor([neg / pos], device=outputs.device)
+                        oloss = F.binary_cross_entropy(
+                            onset_pred, onset_tgt, weight=None, reduction="none"
+                        )
+                        # pos 側を強調
+                        oloss = (
+                            oloss * (1.0 + (bce_pw.view(1, 1, 1, 1) - 1.0) * onset_tgt)
+                        ).mean()
+                        loss = loss + float(onset_head_loss_weight) * oloss
+                        total_onset_h += float(oloss.item())
+                    if dur_head_loss_weight > 0:
+                        dur_pred = model.dur_head(outputs)
+                        dloss = velocity_masked_l1(dur_pred, dur_tgt, onset_mask)
+                        loss = loss + float(dur_head_loss_weight) * dloss
+                        total_dur_h += float(dloss.item())
             scaler.scale(loss).backward()
             scaler.step(optimizer)
             scaler.update()
             total_loss += loss.item()
+            if step == 1 or step % log_every == 0 or step == n_batches:
+                print(
+                    f"epoch {epoch}/{epochs}  step {step}/{n_batches}  "
+                    f"loss={total_loss / step:.6f}  recon={total_recon / max(1, step):.6f}",
+                    flush=True,
+                )
 
-        n = len(dataloader)
+        n = n_batches
         avg_loss = total_loss / n
+        iv_str = (
+            f"  interval={total_interval / n:.6f}"
+            if interval_loss_weight > 0
+            else ""
+        )
+        vel_str = (
+            f"  vel={total_vel / n:.6f}" if vel_loss_weight > 0 else ""
+        )
+        onset_str = (
+            f"  onset_h={total_onset_h / n:.6f}" if onset_head_loss_weight > 0 else ""
+        )
+        dur_str = (
+            f"  dur_h={total_dur_h / n:.6f}" if dur_head_loss_weight > 0 else ""
+        )
         if cvae:
             aux_str = f"  aux={total_aux / n:.6f}" if has_density_head and aux_loss_weight > 0 else ""
             print(
                 f"epoch {epoch}/{epochs}  loss={avg_loss:.6f}  "
                 f"recon={total_recon / n:.6f}  kl={total_kl / n:.6f}  beta={beta_t:.3f}"
                 + aux_str
+                + iv_str
+                + vel_str
+                + onset_str
+                + dur_str,
+                flush=True,
             )
         else:
-            print(f"epoch {epoch}/{epochs}  loss={avg_loss:.6f}")
+            print(f"epoch {epoch}/{epochs}  loss={avg_loss:.6f}{iv_str}{vel_str}", flush=True)
 
-    role = role_from_checkpoint_dir(checkpoint_dir)
-    ckpt_path = part_ckpt_path(role, checkpoint_dir, cvae=cvae)
-    payload = {
-        "model_state_dict": model.state_dict(),
-        "epochs": epochs,
-        "lr": lr,
-        "model_type": ("cvae_film" if use_film else "cvae") if cvae else "unet",
-        "in_channels": input_channels,
-        "out_channels": 11,
-        "role": role,
-    }
-    if cvae:
-        payload["latent_dim"] = latent_dim
-    torch.save(payload, ckpt_path)
-    print(f"チェックポイント保存: {ckpt_path}")
+        # 各 epoch 末に保存（長時間学習の途中落ち対策）
+        role = role_from_checkpoint_dir(checkpoint_dir)
+        ckpt_path = part_ckpt_path(role, checkpoint_dir, cvae=cvae)
+        payload = {
+            "model_state_dict": model.state_dict(),
+            "epochs": epoch,
+            "lr": lr,
+            "model_type": ("cvae_film" if use_film else "cvae") if cvae else "unet",
+            "in_channels": input_channels,
+            "out_channels": 11,
+            "role": role,
+        }
+        if cvae:
+            payload["latent_dim"] = latent_dim
+        torch.save(payload, ckpt_path)
+        print(f"チェックポイント保存: {ckpt_path} (epoch={epoch})", flush=True)
 
 
 def main() -> None:
@@ -402,6 +620,35 @@ def main() -> None:
         ),
     )
     parser.add_argument(
+        "--interval-loss-weight",
+        type=float,
+        default=0.0,
+        help="連続 onset の |Δpitch| を target に近づける損失の重み（0 で無効）",
+    )
+    parser.add_argument(
+        "--vel-loss-weight",
+        type=float,
+        default=0.0,
+        help="強弱 L1（*_vel.npy があるパッチのみ）。Stage1=0 / Stage2>0",
+    )
+    parser.add_argument(
+        "--onset-head-loss-weight",
+        type=float,
+        default=0.0,
+        help="発音ヘッド BCE（ピアノロール onset から教師）。0 で無効",
+    )
+    parser.add_argument(
+        "--dur-head-loss-weight",
+        type=float,
+        default=0.0,
+        help="長さヘッド L1（onset セルのみ）。0 で無効",
+    )
+    parser.add_argument(
+        "--freeze-backbone",
+        action="store_true",
+        help="本体凍結。onset/dur/vel head だけ学習（短時間追加用）",
+    )
+    parser.add_argument(
         "--amp",
         action="store_true",
         help="CUDA AMP(fp16) を使う。AdaIN/FiLM では NaN 化しやすいので既定 OFF",
@@ -449,6 +696,11 @@ def main() -> None:
         mask_ratio=args.mask_ratio,
         use_film=args.use_film,
         aux_loss_weight=args.aux_loss_weight,
+        interval_loss_weight=args.interval_loss_weight,
+        vel_loss_weight=args.vel_loss_weight,
+        onset_head_loss_weight=args.onset_head_loss_weight,
+        dur_head_loss_weight=args.dur_head_loss_weight,
+        freeze_backbone=bool(args.freeze_backbone),
         use_amp=args.amp,
         cache_dataset=bool(args.cache_dataset) and not bool(args.no_cache),
     )

@@ -8,14 +8,21 @@ from makeData.builder import build_music, make_guitar_track
 from makeData.constants import DEFAULT_BARS, DEFAULT_VELOCITY, TICKS_PER_BAR
 
 
-def music_notes_ticks(music: muspy.Music) -> list[tuple[int, int, int]]:
-    """(onset, duration, pitch) in muspy ticks (resolution=4 → 16 ticks/bar)."""
-    notes: list[tuple[int, int, int]] = []
+def music_notes_ticks(music: muspy.Music) -> list[tuple[int, int, int, int]]:
+    """(onset, duration, pitch, velocity) in muspy ticks (resolution=4 → 16 ticks/bar)."""
+    notes: list[tuple[int, int, int, int]] = []
     for track in music.tracks:
         if track.is_drum:
             continue
         for note in track.notes:
-            notes.append((int(note.time), max(1, int(note.duration)), int(note.pitch)))
+            notes.append(
+                (
+                    int(note.time),
+                    max(1, int(note.duration)),
+                    int(note.pitch),
+                    int(getattr(note, "velocity", DEFAULT_VELOCITY) or DEFAULT_VELOCITY),
+                )
+            )
     notes.sort(key=lambda x: x[0])
     return notes
 
@@ -30,47 +37,51 @@ def music_bpm(music: muspy.Music, default: float = 120.0) -> float:
     return float(default)
 
 
-def total_bars_from_notes(notes: list[tuple[int, int, int]]) -> int:
+def total_bars_from_notes(notes: list[tuple]) -> int:
     if not notes:
         return 0
-    end = max(on + dur for on, dur, _ in notes)
+    end = max(int(n[0]) + int(n[1]) for n in notes)
     return max(1, (end + TICKS_PER_BAR - 1) // TICKS_PER_BAR)
 
 
 def slice_notes_window(
-    notes: list[tuple[int, int, int]],
+    notes: list[tuple],
     *,
     start_bar: int,
     bars: int = DEFAULT_BARS,
-) -> list[tuple[int, int, int]]:
+) -> list[tuple]:
     start = start_bar * TICKS_PER_BAR
     end = start + bars * TICKS_PER_BAR
-    out: list[tuple[int, int, int]] = []
-    for on, dur, pitch in notes:
+    out: list[tuple] = []
+    for note in notes:
+        on, dur, pitch = int(note[0]), int(note[1]), int(note[2])
+        vel = int(note[3]) if len(note) > 3 else DEFAULT_VELOCITY
         note_end = on + dur
         if note_end <= start or on >= end:
             continue
         new_on = max(on, start) - start
         new_end = min(note_end, end) - start
         if new_end > new_on:
-            out.append((new_on, new_end - new_on, pitch))
+            out.append((new_on, new_end - new_on, pitch, vel))
     return out
 
 
 def notes_to_music(
-    notes: list[tuple[int, int, int]],
+    notes: list[tuple],
     *,
     bars: int,
     bpm: float,
 ) -> muspy.Music:
     track = make_guitar_track("LeadTarget")
-    for on, dur, pitch in notes:
+    for note in notes:
+        on, dur, pitch = int(note[0]), int(note[1]), int(note[2])
+        vel = int(note[3]) if len(note) > 3 else DEFAULT_VELOCITY
         track.append(
             muspy.Note(
                 time=int(on),
                 pitch=int(pitch),
                 duration=max(1, int(dur)),
-                velocity=DEFAULT_VELOCITY,
+                velocity=max(1, min(127, int(vel))),
             )
         )
     return build_music(track, bars=bars, tempo=float(bpm))

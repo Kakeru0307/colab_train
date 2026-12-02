@@ -22,18 +22,19 @@ def _pitch_class(pitch: int) -> int:
     return int(pitch) % 12
 
 
-def estimate_key_from_notes(notes: list[tuple[int, int, int]]) -> str:
-    """notes: (onset_tick, duration_tick, pitch). 最頻ピッチクラスをキー候補にする。"""
+def estimate_key_from_notes(notes: list[tuple]) -> str:
+    """notes: (onset_tick, duration_tick, pitch[, velocity]). 最頻ピッチクラスをキー候補にする。"""
     if not notes:
         return "C"
     weights = np.zeros(12, dtype=np.float64)
-    for _on, dur, pitch in notes:
+    for note in notes:
+        _on, dur, pitch = int(note[0]), int(note[1]), int(note[2])
         weights[_pitch_class(pitch)] += max(1, int(dur))
     return KEYS[int(np.argmax(weights))]
 
 
 def estimate_chords_per_bar(
-    notes: list[tuple[int, int, int]],
+    notes: list[tuple],
     *,
     bars: int,
     key: str | None = None,
@@ -54,7 +55,8 @@ def estimate_chords_per_bar(
         start = bar * TICKS_PER_BAR
         end = start + TICKS_PER_BAR
         chroma = np.zeros(12, dtype=np.float64)
-        for on, dur, pitch in notes:
+        for note in notes:
+            on, dur, pitch = int(note[0]), int(note[1]), int(note[2])
             note_end = on + max(1, dur)
             if note_end <= start or on >= end:
                 continue

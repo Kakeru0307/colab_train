@@ -9,6 +9,8 @@ import torch.nn.functional as F
 
 DEFAULT_ENCODER = "resnet18"
 DEFAULT_LATENT_DIM = 16
+# dur_head 出力 [0,1] → tick に戻すときの最大長
+DUR_HEAD_MAX_TICKS = 32
 
 
 def build_unet(
@@ -280,6 +282,27 @@ class FiLMCVAEUNet(nn.Module):
 
         # 補助損失ヘッド（z → ノート密度）
         self.density_head = DensityHead(latent_dim)
+
+        # 発音 / 長さ / 強弱（デコーダ出力 → 各 (B,1,T,P) in [0,1]）
+        # 長さは「最大 DUR_HEAD_MAX_TICKS tick」への正規化。推論で tick に戻す。
+        self.onset_head = nn.Sequential(
+            nn.Conv2d(out_channels, 32, kernel_size=3, padding=1),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(32, 1, kernel_size=1),
+            nn.Sigmoid(),
+        )
+        self.dur_head = nn.Sequential(
+            nn.Conv2d(out_channels, 32, kernel_size=3, padding=1),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(32, 1, kernel_size=1),
+            nn.Sigmoid(),
+        )
+        self.vel_head = nn.Sequential(
+            nn.Conv2d(out_channels, 32, kernel_size=3, padding=1),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(32, 1, kernel_size=1),
+            nn.Sigmoid(),
+        )
 
         # forward 中に z を渡すための一時領域（hook 経由で参照）
         self._z_current: torch.Tensor | None = None
