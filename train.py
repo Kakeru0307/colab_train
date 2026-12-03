@@ -214,6 +214,8 @@ def train(
     onset_weight: float = 1.0,
     midbar_onset_bonus: float = 1.0,
     resume: Path | None = None,
+    start_epoch: int | None = None,
+    mirror_ckpt_dir: Path | None = None,
     cvae: bool = False,
     latent_dim: int = DEFAULT_LATENT_DIM,
     beta: float = 1.0,
@@ -290,6 +292,7 @@ def train(
             in_channels=input_channels,
             encoder_weights=encoder_weights,
         ).to(device)
+    completed_epochs = 0
     if resume is not None:
         checkpoint = torch.load(resume, map_location=device, weights_only=False)
         state = checkpoint["model_state_dict"]
@@ -308,8 +311,14 @@ def train(
             print(f"再開: 欠落キー {len(missing)} 個（新規 head 等は初期値）")
         if unexpected:
             print(f"再開: 未使用キー {len(unexpected)} 個")
-        prev_epochs = checkpoint.get("epochs", "?")
-        print(f"再開: {resume} から重みを読み込み（前 epochs={prev_epochs}）")
+        try:
+            completed_epochs = int(checkpoint.get("epochs", 0) or 0)
+        except (TypeError, ValueError):
+            completed_epochs = 0
+        print(f"再開: {resume} から重みを読み込み（ckpt epochs={completed_epochs}）")
+    if start_epoch is not None:
+        completed_epochs = max(0, int(start_epoch))
+        print(f"通算 epoch 開始位置を上書き: start_epoch={completed_epochs}")
 
     train_params = list(model.parameters())
     if freeze_backbone:
@@ -336,7 +345,17 @@ def train(
     if dur_head_loss_weight > 0 and not has_dur_head:
         print("警告: --dur-head-loss-weight>0 だが dur_head がありません")
 
+    if epochs <= 0:
+        print(f"追加 epochs={epochs} → 学習スキップ（通算={completed_epochs}）")
+        return
+
+    print(
+        f"学習ループ: 追加 {epochs} epoch（通算 {completed_epochs + 1}.."
+        f"{completed_epochs + epochs}）",
+        flush=True,
+    )
     for epoch in range(1, epochs + 1):
+        total_epoch = completed_epochs + epoch
         model.train()
         total_loss = 0.0
         total_recon = 0.0
@@ -346,7 +365,8 @@ def train(
         total_vel = 0.0
         total_onset_h = 0.0
         total_dur_h = 0.0
-        beta_t = kl_weight(epoch, beta=beta, anneal_epochs=kl_anneal_epochs)
+        # KL anneal は「このラン内の相対 epoch」ではなく通算を使う
+        beta_t = kl_weight(total_epoch, beta=beta, anneal_epochs=kl_anneal_epochs)
         n_batches = len(dataloader)
         log_every = max(1, min(500, n_batches // 10))
         for step, batch in enumerate(dataloader, start=1):
@@ -441,7 +461,7 @@ def train(
             total_loss += loss.item()
             if step == 1 or step % log_every == 0 or step == n_batches:
                 print(
-                    f"epoch {epoch}/{epochs}  step {step}/{n_batches}  "
+                    f"epoch {total_epoch} (+{epoch}/{epochs})  step {step}/{n_batches}  "
                     f"loss={total_loss / step:.6f}  recon={total_recon / max(1, step):.6f}",
                     flush=True,
                 )
@@ -465,7 +485,7 @@ def train(
         if cvae:
             aux_str = f"  aux={total_aux / n:.6f}" if has_density_head and aux_loss_weight > 0 else ""
             print(
-                f"epoch {epoch}/{epochs}  loss={avg_loss:.6f}  "
+                f"epoch {total_epoch} (+{epoch}/{epochs})  loss={avg_loss:.6f}  "
                 f"recon={total_recon / n:.6f}  kl={total_kl / n:.6f}  beta={beta_t:.3f}"
                 + aux_str
                 + iv_str
@@ -475,14 +495,18 @@ def train(
                 flush=True,
             )
         else:
-            print(f"epoch {epoch}/{epochs}  loss={avg_loss:.6f}{iv_str}{vel_str}", flush=True)
+            print(
+                f"epoch {total_epoch} (+{epoch}/{epochs})  loss={avg_loss:.6f}"
+                f"{iv_str}{vel_str}",
+                flush=True,
+            )
 
-        # 各 epoch 末に保存（長時間学習の途中落ち対策）
+        # 各 epoch 末に保存（長時間学習の途中落ち対策）。epochs は通算。
         role = role_from_checkpoint_dir(checkpoint_dir)
         ckpt_path = part_ckpt_path(role, checkpoint_dir, cvae=cvae)
         payload = {
             "model_state_dict": model.state_dict(),
-            "epochs": epoch,
+            "epochs": total_epoch,
             "lr": lr,
             "model_type": ("cvae_film" if use_film else "cvae") if cvae else "unet",
             "in_channels": input_channels,
@@ -492,7 +516,29 @@ def train(
         if cvae:
             payload["latent_dim"] = latent_dim
         torch.save(payload, ckpt_path)
-        print(f"チェックポイント保存: {ckpt_path} (epoch={epoch})", flush=True)
+        print(f"チェックポイント保存: {ckpt_path} (epochs={total_epoch})", flush=True)
+        if mirror_ckpt_dir is not None:
+            import json
+            import shutil
+
+            mirror_ckpt_dir = Path(mirror_ckpt_dir)
+            mirror_ckpt_dir.mkdir(parents=True, exist_ok=True)
+            mirror_path = mirror_ckpt_dir / ckpt_path.name
+            shutil.copy2(ckpt_path, mirror_path)
+            progress = {
+                "completed_epochs": total_epoch,
+                "ckpt": ckpt_path.name,
+                "local_ckpt": str(ckpt_path),
+                "mirror_ckpt": str(mirror_path),
+            }
+            (mirror_ckpt_dir / "progress.json").write_text(
+                json.dumps(progress, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            print(
+                f"Drive/mirror 保存: {mirror_path}  progress={total_epoch}",
+                flush=True,
+            )
 
 
 def main() -> None:
@@ -540,6 +586,21 @@ def main() -> None:
         type=Path,
         default=None,
         help="既存チェックポイントから重みを読み込んで学習を継続する",
+    )
+    parser.add_argument(
+        "--start-epoch",
+        type=int,
+        default=None,
+        help=(
+            "通算で完了済みの epoch 数を上書き（保存される epochs はこの値から加算）。"
+            "Colab 切断後に ckpt 内の epochs がラン内カウンタのままのとき補正用"
+        ),
+    )
+    parser.add_argument(
+        "--mirror-ckpt-dir",
+        type=Path,
+        default=None,
+        help="各 epoch 末に last.pt と progress.json をここへコピー（Drive パス可）",
     )
     parser.add_argument(
         "--encoder-weights",
@@ -684,6 +745,8 @@ def main() -> None:
         onset_weight=args.onset_weight,
         midbar_onset_bonus=args.midbar_onset_bonus,
         resume=args.resume,
+        start_epoch=args.start_epoch,
+        mirror_ckpt_dir=args.mirror_ckpt_dir,
         cvae=args.cvae,
         latent_dim=args.latent_dim,
         beta=args.beta,
