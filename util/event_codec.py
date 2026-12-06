@@ -1,0 +1,317 @@
+"""スロット・イベント ↔ (C,T,P) テンソル／MIDIノート。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+import pretty_midi as pm
+
+from makeData.event_schema import (
+    BASS_DELTA_CH,
+    BASS_DUR_CH,
+    BASS_DUR_MAX_TICKS,
+    BASS_EVENT_CHANNELS,
+    BASS_ONSET_CH,
+    BASS_PITCH_MAX,
+    BASS_PITCH_MIN,
+    BASS_VEL_CH,
+    DELTA_T_MAX,
+    DELTA_T_MIN,
+    DRUM_DELTA_CH,
+    DRUM_EVENT_CHANNELS,
+    DRUM_FIXED_DURATION_TICKS,
+    DRUM_K_PITCHES,
+    DRUM_ONSET_CH,
+    DRUM_VEL_CH,
+    PATCH_SLOTS,
+    SLOTS_PER_BAR,
+    clamp_delta_t,
+    delta_t_to_unit,
+    map_roland_to_k,
+    unit_to_delta_t,
+)
+
+
+@dataclass(frozen=True)
+class DrumHit:
+    slot: int
+    k: int
+    delta_t: float
+    velocity: float  # 0-1
+
+
+@dataclass(frozen=True)
+class BassNote:
+    slot: int
+    pitch: int
+    delta_t: float
+    velocity: float  # 0-1
+    duration_ticks: int
+
+
+def _seconds_per_slot(bpm: float) -> float:
+    # 16th note at bpm
+    return (60.0 / float(bpm)) / 4.0
+
+
+def drum_hits_from_pretty_midi(
+    midi: pm.PrettyMIDI,
+    *,
+    bpm: float,
+    start_slot: int = 0,
+    n_slots: int = PATCH_SLOTS,
+) -> list[DrumHit]:
+    """GMD MIDI → DrumHit（Roland map）。"""
+    sps = _seconds_per_slot(bpm)
+    t0 = float(start_slot) * sps
+    t1 = float(start_slot + n_slots) * sps
+    hits: list[DrumHit] = []
+    for inst in midi.instruments:
+        if not inst.is_drum and inst.program != 0:
+            # GMD は channel 10; pretty_midi は is_drum True が多い
+            pass
+        notes = inst.notes
+        for n in notes:
+            if n.start < t0 or n.start >= t1:
+                continue
+            k = map_roland_to_k(int(n.pitch))
+            if k is None:
+                continue
+            rel = (float(n.start) - t0) / sps
+            slot_local = int(np.floor(rel + 1e-8))
+            if slot_local < 0 or slot_local >= n_slots:
+                continue
+            dt = clamp_delta_t(rel - float(slot_local))
+            vel = float(np.clip(n.velocity / 127.0, 0.0, 1.0))
+            hits.append(
+                DrumHit(
+                    slot=start_slot + slot_local,
+                    k=k,
+                    delta_t=dt,
+                    velocity=vel,
+                )
+            )
+    return hits
+
+
+def encode_drum_hits(
+    hits: list[DrumHit],
+    *,
+    start_slot: int = 0,
+    n_slots: int = PATCH_SLOTS,
+) -> np.ndarray:
+    """→ (3, T, 128) float32。"""
+    out = np.zeros((DRUM_EVENT_CHANNELS, n_slots, 128), dtype=np.float32)
+    for h in hits:
+        s = int(h.slot) - int(start_slot)
+        if s < 0 or s >= n_slots:
+            continue
+        pitch = int(DRUM_K_PITCHES[h.k])
+        # 同一 (slot,k) は後勝ち（vel 大きい方を残す）
+        if out[DRUM_ONSET_CH, s, pitch] > 0 and out[DRUM_VEL_CH, s, pitch] >= h.velocity:
+            continue
+        out[DRUM_ONSET_CH, s, pitch] = 1.0
+        out[DRUM_DELTA_CH, s, pitch] = delta_t_to_unit(h.delta_t)
+        out[DRUM_VEL_CH, s, pitch] = float(h.velocity)
+    return out
+
+
+def _local_max_mask(score: np.ndarray) -> np.ndarray:
+    """1D スコアの狭義局所最大。絶対しきい値は使わない。"""
+    s = np.asarray(score, dtype=np.float32).reshape(-1)
+    t = int(s.shape[0])
+    mask = np.zeros(t, dtype=bool)
+    if t == 0:
+        return mask
+    if t == 1:
+        mask[0] = True
+        return mask
+    if s[0] > s[1]:
+        mask[0] = True
+    if s[t - 1] > s[t - 2]:
+        mask[t - 1] = True
+    for i in range(1, t - 1):
+        if s[i] > s[i - 1] and s[i] > s[i + 1]:
+            mask[i] = True
+    return mask
+
+
+# 小節(=16 slot)あたりの上限。値しきい値ではなく密度の構造制約。
+_DRUM_MAX_HITS_PER_BAR: dict[int, int] = {
+    0: 4,  # kick
+    1: 4,  # snare
+    2: 8,  # chh
+    3: 4,  # ohh
+    4: 2,
+    5: 2,
+    6: 2,
+    7: 2,  # crash
+    8: 4,  # ride
+}
+
+
+def decode_drum_tensor(
+    tensor: np.ndarray,
+    *,
+    force_delta_zero: bool = True,
+) -> list[DrumHit]:
+    """(3,T,P) → hits。
+
+    イベント化は各 k の時間方向局所最大のみ（onset_th なし）。
+    既定では Δt=0（16分スロット位置）。
+    """
+    arr = np.asarray(tensor, dtype=np.float32)
+    if arr.ndim != 3 or arr.shape[0] < 3:
+        raise ValueError(f"expected (3,T,P), got {arr.shape}")
+    _, t_len, _ = arr.shape
+    hits: list[DrumHit] = []
+    for k, pitch in enumerate(DRUM_K_PITCHES):
+        score = arr[DRUM_ONSET_CH, :, int(pitch)]
+        peaks = _local_max_mask(score)
+        # 小節ごとにスコア上位だけ残す
+        max_per_bar = int(_DRUM_MAX_HITS_PER_BAR.get(k, 4))
+        keep = np.zeros(t_len, dtype=bool)
+        for bar0 in range(0, t_len, SLOTS_PER_BAR):
+            bar1 = min(t_len, bar0 + SLOTS_PER_BAR)
+            idx = np.where(peaks[bar0:bar1])[0] + bar0
+            if idx.size == 0:
+                continue
+            if idx.size > max_per_bar:
+                order = np.argsort(score[idx])[::-1][:max_per_bar]
+                idx = idx[order]
+            keep[idx] = True
+        for s in np.where(keep)[0]:
+            s = int(s)
+            if force_delta_zero:
+                dt = 0.0
+            else:
+                dt = unit_to_delta_t(float(arr[DRUM_DELTA_CH, s, pitch]))
+            hits.append(
+                DrumHit(
+                    slot=s,
+                    k=k,
+                    delta_t=dt,
+                    velocity=float(np.clip(arr[DRUM_VEL_CH, s, pitch], 0.0, 1.0)),
+                )
+            )
+    hits.sort(key=lambda h: (h.slot, h.k))
+    return hits
+
+
+def drum_hits_to_pretty_midi(
+    hits: list[DrumHit],
+    *,
+    bpm: float,
+) -> pm.PrettyMIDI:
+    sps = _seconds_per_slot(bpm)
+    midi = pm.PrettyMIDI(initial_tempo=bpm)
+    inst = pm.Instrument(program=0, is_drum=True, name="Drums")
+    for h in hits:
+        start = (float(h.slot) + float(h.delta_t)) * sps
+        dur_ticks = int(DRUM_FIXED_DURATION_TICKS.get(h.k, 1))
+        end = start + dur_ticks * sps
+        inst.notes.append(
+            pm.Note(
+                velocity=int(np.clip(round(h.velocity * 127.0), 1, 127)),
+                pitch=int(DRUM_K_PITCHES[h.k]),
+                start=float(start),
+                end=float(max(end, start + 1e-3)),
+            )
+        )
+    midi.instruments.append(inst)
+    return midi
+
+
+def bass_notes_from_instrument(
+    inst: pm.Instrument,
+    *,
+    bpm: float,
+    start_slot: int = 0,
+    n_slots: int = PATCH_SLOTS,
+) -> list[BassNote]:
+    sps = _seconds_per_slot(bpm)
+    t0 = float(start_slot) * sps
+    t1 = float(start_slot + n_slots) * sps
+    notes: list[BassNote] = []
+    for n in inst.notes:
+        if n.start < t0 or n.start >= t1:
+            continue
+        pitch = int(n.pitch)
+        if pitch < BASS_PITCH_MIN - 5 or pitch > BASS_PITCH_MAX + 5:
+            continue
+        pitch = int(np.clip(pitch, BASS_PITCH_MIN, BASS_PITCH_MAX))
+        rel = (float(n.start) - t0) / sps
+        slot_local = int(np.floor(rel + 1e-8))
+        if slot_local < 0 or slot_local >= n_slots:
+            continue
+        dt = clamp_delta_t(rel - float(slot_local))
+        dur_ticks = int(
+            np.clip(round((float(n.end) - float(n.start)) / sps), 1, BASS_DUR_MAX_TICKS)
+        )
+        notes.append(
+            BassNote(
+                slot=start_slot + slot_local,
+                pitch=pitch,
+                delta_t=dt,
+                velocity=float(np.clip(n.velocity / 127.0, 0.0, 1.0)),
+                duration_ticks=dur_ticks,
+            )
+        )
+    return notes
+
+
+def encode_bass_notes(
+    notes: list[BassNote],
+    *,
+    start_slot: int = 0,
+    n_slots: int = PATCH_SLOTS,
+) -> np.ndarray:
+    """→ (4,T,128)。スロット単音。"""
+    out = np.zeros((BASS_EVENT_CHANNELS, n_slots, 128), dtype=np.float32)
+    for n in notes:
+        s = int(n.slot) - int(start_slot)
+        if s < 0 or s >= n_slots:
+            continue
+        p = int(n.pitch)
+        if out[BASS_ONSET_CH, s, p] > 0 and out[BASS_VEL_CH, s, p] >= n.velocity:
+            continue
+        if out[BASS_ONSET_CH, s].any():
+            out[:, s, :] = 0.0
+        out[BASS_ONSET_CH, s, p] = 1.0
+        out[BASS_DELTA_CH, s, p] = delta_t_to_unit(n.delta_t)
+        out[BASS_DUR_CH, s, p] = float(n.duration_ticks) / float(BASS_DUR_MAX_TICKS)
+        out[BASS_VEL_CH, s, p] = float(n.velocity)
+    return out
+
+
+def decode_bass_tensor(
+    tensor: np.ndarray,
+    *,
+    onset_th: float = 0.5,
+) -> list[BassNote]:
+    arr = np.asarray(tensor, dtype=np.float32)
+    _, t_len, _ = arr.shape
+    notes: list[BassNote] = []
+    for s in range(t_len):
+        for p in range(BASS_PITCH_MIN, BASS_PITCH_MAX + 1):
+            if arr[BASS_ONSET_CH, s, p] < onset_th:
+                continue
+            dur = int(
+                np.clip(
+                    round(float(arr[BASS_DUR_CH, s, p]) * BASS_DUR_MAX_TICKS),
+                    1,
+                    BASS_DUR_MAX_TICKS,
+                )
+            )
+            notes.append(
+                BassNote(
+                    slot=s,
+                    pitch=p,
+                    delta_t=unit_to_delta_t(float(arr[BASS_DELTA_CH, s, p])),
+                    velocity=float(np.clip(arr[BASS_VEL_CH, s, p], 0.0, 1.0)),
+                    duration_ticks=dur,
+                )
+            )
+            break
+    return notes
