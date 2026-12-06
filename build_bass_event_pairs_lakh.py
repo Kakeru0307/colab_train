@@ -246,7 +246,13 @@ def _process_one_song(
             saved += 1
             stats["n_patches"] += 1
             continue
-        np.save(tonal_path, tonal)
+        try:
+            np.save(tonal_path, tonal)
+        except OSError as exc:
+            raise OSError(
+                f"ディスク不足などで保存失敗: {tonal_path} ({exc}). "
+                "不要データを消すか max-songs を下げて再実行。"
+            ) from exc
         np.save(in_dir / f"{stem}_cond.npy", np.float32(bpm_to_unit(bpm)))
         np.save(in_dir / f"{stem}_genre.npy", genre_vec)
         np.save(in_dir / f"{stem}_technique.npy", technique_vec)
