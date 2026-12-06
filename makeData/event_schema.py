@@ -85,7 +85,13 @@ DRUM_VEL_CH: Final[int] = 2
 # --- Bass ---
 BASS_PITCH_MIN: Final[int] = 28
 BASS_PITCH_MAX: Final[int] = 55
-BASS_PROGRAMS: Final[frozenset[int]] = frozenset({33, 34})
+# 33=finger, 34=pick, 35=fretless, 36/37=slap
+BASS_PROGRAMS: Final[frozenset[int]] = frozenset({33, 34, 35, 36, 37})
+# technique one-hot index (0=finger,1=pick,2=fretless,3=slap)
+BASS_PROG_TO_TECHNIQUE: Final[dict[int, int]] = {33: 0, 34: 1, 35: 2, 36: 3, 37: 3}
+BASS_N_TECHNIQUE: Final[int] = 4
+# combined cond dim: genre(6) + technique(4)
+BASS_COND_DIM: Final[int] = 10
 BASS_EVENT_CHANNELS: Final[int] = 4  # onset, delta_unit, dur_norm, vel_norm
 BASS_ONSET_CH: Final[int] = 0
 BASS_DELTA_CH: Final[int] = 1

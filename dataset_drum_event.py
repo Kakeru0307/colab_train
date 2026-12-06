@@ -1,4 +1,9 @@
-"""Drum イベント pairs Dataset（in=24 → target 3ch event）。"""
+"""Drum イベント pairs Dataset。
+
+input : tonal11 + bpm1 + beat12 + density1 + fill1 = 26ch
+genre  : 6-dim ベクトル（*_genre.npy）→ genre_proj で z に加算
+target : (3,T,P) onset/delta/vel
+"""
 
 from __future__ import annotations
 
@@ -10,6 +15,8 @@ from torch.utils.data import DataLoader, Dataset
 
 from dataset_drum import make_beat_onehot_map
 from util.density_cond import make_bpm_cond_map
+
+GENRE_DIM = 6
 
 
 class DrumEventPairDataset(Dataset):
@@ -23,24 +30,57 @@ class DrumEventPairDataset(Dataset):
     def __len__(self) -> int:
         return len(self.files)
 
-    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+    def __getitem__(self, idx: int) -> tuple:
         tg_path = self.files[idx]
-        # target/.../barXXXX_drum_event.npy → input/.../barXXXX_tonal.npy
         rel = tg_path.relative_to(self.target_dir)
         stem = tg_path.name.replace("_drum_event.npy", "")
         in_dir = self.input_dir / rel.parent
+
         tonal = np.load(in_dir / f"{stem}_tonal.npy").astype(np.float32)
         h, w = int(tonal.shape[1]), int(tonal.shape[2])
+
+        # BPM
         bpm_path = in_dir / f"{stem}_cond.npy"
-        beat_path = in_dir / f"{stem}_beat.npy"
         bpm_unit = float(np.asarray(np.load(bpm_path)).reshape(-1)[0])
-        # reconstruct bpm approx from unit for map helper: unit is already 0-1
         bpm_map = np.full((1, h, w), np.float32(bpm_unit), dtype=np.float32)
+
+        # beat (time_feel)
+        beat_path = in_dir / f"{stem}_beat.npy"
         beat_id = int(np.asarray(np.load(beat_path)).reshape(-1)[0])
         beat_map = make_beat_onehot_map(beat_id, height=h, width=w)
-        x = np.concatenate([tonal, bpm_map, beat_map], axis=0)
+
+        # density
+        density_path = in_dir / f"{stem}_density.npy"
+        if density_path.is_file():
+            density_val = float(np.asarray(np.load(density_path)).reshape(-1)[0])
+        else:
+            density_val = 0.5
+        density_map = np.full((1, h, w), np.float32(density_val), dtype=np.float32)
+
+        # fill
+        fill_path = in_dir / f"{stem}_fill.npy"
+        if fill_path.is_file():
+            fill_val = float(np.asarray(np.load(fill_path)).reshape(-1)[0])
+        else:
+            fill_val = 0.0
+        fill_map = np.full((1, h, w), np.float32(fill_val), dtype=np.float32)
+
+        # input concat: 11+1+12+1+1 = 26ch
+        x = np.concatenate([tonal, bpm_map, beat_map, density_map, fill_map], axis=0)
+
+        # genre_vec (6-dim) — model の genre_proj に渡す
+        genre_path = in_dir / f"{stem}_genre.npy"
+        if genre_path.is_file():
+            genre = np.asarray(np.load(genre_path), dtype=np.float32).reshape(-1)
+        else:
+            genre = np.zeros(GENRE_DIM, dtype=np.float32)
+
         y = np.load(tg_path).astype(np.float32)
-        return torch.from_numpy(x), torch.from_numpy(y)
+        return (
+            torch.from_numpy(x),
+            torch.from_numpy(y),
+            torch.from_numpy(genre),
+        )
 
 
 def get_drum_event_dataloader(

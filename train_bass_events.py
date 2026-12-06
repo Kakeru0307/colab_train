@@ -107,9 +107,10 @@ def train(
     )
 
     if cvae:
-        model = build_cvae(in_channels=in_ch, out_channels=out_ch, latent_dim=latent_dim).to(
-            device
-        )
+        model = build_cvae(
+            in_channels=in_ch, out_channels=out_ch, latent_dim=latent_dim,
+            use_film=True, genre_dim=10,  # genre(6)+technique(4)
+        ).to(device)
     else:
         model = build_unet(in_channels=in_ch, out_channels=out_ch).to(device)
 
@@ -129,12 +130,12 @@ def train(
         epoch = start_epoch + i
         model.train()
         total = 0.0
-        for x, y in loader:
-            x = x.to(device)
-            y = y.to(device)
+        for batch in loader:
+            x, y = batch[0].to(device), batch[1].to(device)
+            cond = batch[2].to(device) if len(batch) > 2 else None
             opt.zero_grad(set_to_none=True)
             if cvae:
-                out = model(x, y)
+                out = model(x, y, genre=cond)
                 if isinstance(out, tuple):
                     logits, mu, logvar = out[0], out[1], out[2]
                     kl = -0.5 * torch.mean(1 + logvar - mu.pow(2) - logvar.exp())

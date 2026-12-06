@@ -1,7 +1,8 @@
 """GMD midionly → Drum スロット・イベント pairs。
 
-input : ゼロ tonal11 + BPM cond + beat one-hot（style 粗マップ）
+input : ゼロ tonal11 + BPM cond + beat one-hot（style 粗マップ）+ density1 + fill1
 target: (3,128,128) onset/delta/vel（Magenta k 列）
+genre_vec(6) は *_genre.npy として別途保存し、genre_proj に渡す。
 """
 
 from __future__ import annotations
@@ -21,6 +22,31 @@ from makeData.drum import beat_type_to_id
 from makeData.event_schema import PATCH_SLOTS
 from util.density_cond import bpm_to_unit, make_bpm_cond_map
 from util.event_codec import drum_hits_from_pretty_midi, encode_drum_hits
+
+# GMD style → MUSIC_AXES(6) : rock/jazz/electronic/classical/energy/ballad
+_STYLE_TO_AXIS: dict[str, str] = {
+    "rock": "rock", "metal": "rock", "punk": "rock",
+    "jazz": "jazz", "blues": "jazz",
+    "electronic": "electronic",
+    "classical": "classical",
+    "funk": "energy", "soul": "energy", "gospel": "energy",
+    "hiphop": "energy", "hip-hop": "energy", "afrobeat": "energy",
+    "country": "ballad", "folk": "ballad",
+    "latin": "jazz", "neworleans": "jazz",
+    "pop": "rock",   # 粗いが rock 寄りが多い
+    "dance": "electronic",
+}
+_AXES_ORDER = ("rock", "jazz", "electronic", "classical", "energy", "ballad")
+_AXIS_IDX = {a: i for i, a in enumerate(_AXES_ORDER)}
+
+
+def _style_to_genre_vec(style: str) -> np.ndarray:
+    vec = np.zeros(6, dtype=np.float32)
+    primary = str(style or "").split("/")[0].strip().lower().replace(" ", "")
+    axis = _STYLE_TO_AXIS.get(primary)
+    if axis is not None:
+        vec[_AXIS_IDX[axis]] = 1.0
+    return vec
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_GMD = Path(r"c:\Users\kake0\github\研究\data_local\_probe_gmd\out\groove")
@@ -107,6 +133,10 @@ def build_pairs(
         # non-overlap 8-bar patches
         song_id = rel.replace("/", "_").replace(".mid", "")
         saved = 0
+        # 曲単位の genre_vec（style → MUSIC_AXES 6-dim）
+        style_str = row.get("style", "")
+        genre_vec = _style_to_genre_vec(style_str)
+
         for start in range(0, max(1, total_slots - PATCH_SLOTS + 1), PATCH_SLOTS):
             hits = drum_hits_from_pretty_midi(
                 midi, bpm=bpm, start_slot=start, n_slots=PATCH_SLOTS
@@ -118,6 +148,11 @@ def build_pairs(
             cond = make_bpm_cond_map(bpm, height=PATCH_SLOTS, width=128)
             beat = make_beat_onehot_map(beat_id, height=PATCH_SLOTS, width=128)
 
+            # density: このパッチ内の onset 密度（hits / PATCH_SLOTS → 0-1）
+            density = np.float32(min(1.0, len(hits) / max(1, PATCH_SLOTS)))
+            # fill: GMD に自動検出が難しいためプレースホルダー 0
+            fill = np.float32(0.0)
+
             in_dir = input_root / song_id
             tg_dir = target_root / song_id
             in_dir.mkdir(parents=True, exist_ok=True)
@@ -126,9 +161,13 @@ def build_pairs(
             np.save(in_dir / f"{stem}_tonal.npy", tonal.astype(np.float32))
             np.save(in_dir / f"{stem}_cond.npy", np.float32(bpm_to_unit(bpm)))
             np.save(in_dir / f"{stem}_beat.npy", np.int64(beat_id))
-            # also store expanded maps for dataset convenience
+            # expanded maps for dataset convenience
             np.save(in_dir / f"{stem}_bpm_map.npy", cond)
             np.save(in_dir / f"{stem}_beat_map.npy", beat)
+            # 合意条件: genre / density / fill
+            np.save(in_dir / f"{stem}_genre.npy", genre_vec)
+            np.save(in_dir / f"{stem}_density.npy", density)
+            np.save(in_dir / f"{stem}_fill.npy", fill)
             np.save(tg_dir / f"{stem}_drum_event.npy", target)
             saved += 1
             stats["n_patches"] += 1

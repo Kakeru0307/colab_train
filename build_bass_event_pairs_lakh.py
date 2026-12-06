@@ -21,15 +21,51 @@ import pyarrow.parquet as pq
 from huggingface_hub import HfFileSystem
 
 from makeData.event_schema import (
+    BASS_COND_DIM,
     BASS_IN_RANGE_FRAC,
     BASS_MAX_POLY_FRAC,
     BASS_MIN_NOTES,
     BASS_MIN_VEL_UNIQUE,
+    BASS_N_TECHNIQUE,
     BASS_PITCH_MAX,
     BASS_PITCH_MIN,
+    BASS_PROG_TO_TECHNIQUE,
     BASS_PROGRAMS,
     PATCH_SLOTS,
 )
+
+# MidiCaps genre tag → MUSIC_AXES(6): rock/jazz/electronic/classical/energy/ballad
+_MIDICAS_GENRE_TO_AXIS: dict[str, str] = {
+    "rock": "rock", "metal": "rock", "punk": "rock", "alternative": "rock",
+    "jazz": "jazz", "blues": "jazz", "latin": "jazz",
+    "electronic": "electronic", "techno": "electronic", "trance": "electronic",
+    "house": "electronic", "ambient": "electronic",
+    "classical": "classical",
+    "funk": "energy", "r&b": "energy", "soul": "energy", "hip-hop": "energy",
+    "hiphop": "energy", "gospel": "energy", "reggae": "energy",
+    "folk": "ballad", "country": "ballad", "pop": "ballad", "new age": "ballad",
+}
+_MUSIC_AXES_ORDER = ("rock", "jazz", "electronic", "classical", "energy", "ballad")
+_AXIS_IDX = {a: i for i, a in enumerate(_MUSIC_AXES_ORDER)}
+
+
+def _genre_to_vec(genre_str: str | None) -> np.ndarray:
+    vec = np.zeros(6, dtype=np.float32)
+    if not genre_str:
+        return vec
+    for tag in str(genre_str).lower().replace(";", ",").split(","):
+        tag = tag.strip()
+        axis = _MIDICAS_GENRE_TO_AXIS.get(tag)
+        if axis is not None:
+            vec[_AXIS_IDX[axis]] = 1.0
+    return vec
+
+
+def _technique_onehot(prog: int) -> np.ndarray:
+    vec = np.zeros(BASS_N_TECHNIQUE, dtype=np.float32)
+    idx = BASS_PROG_TO_TECHNIQUE.get(int(prog), 0)
+    vec[idx] = 1.0
+    return vec
 from util.density_cond import bpm_to_unit
 from util.event_codec import bass_notes_from_instrument, encode_bass_notes
 
@@ -155,6 +191,7 @@ def _process_one_song(
     id_: str,
     midi_bytes: object,
     tempo: object,
+    genre_str: str | None = None,
     input_root: Path,
     target_root: Path,
     midi_keep: Path,
@@ -183,6 +220,12 @@ def _process_one_song(
     end_t = float(midi.get_end_time())
     sps = (60.0 / bpm) / 4.0
     total_slots = max(PATCH_SLOTS, int(np.ceil(end_t / sps)))
+
+    # 条件ベクトル（曲単位）
+    genre_vec = _genre_to_vec(genre_str)
+    technique_vec = _technique_onehot(int(bass.program))
+    cond_vec = np.concatenate([genre_vec, technique_vec], axis=0)  # (10,)
+
     saved = 0
     for start in range(0, max(1, total_slots - PATCH_SLOTS + 1), PATCH_SLOTS):
         notes = bass_notes_from_instrument(
@@ -205,6 +248,9 @@ def _process_one_song(
             continue
         np.save(tonal_path, tonal)
         np.save(in_dir / f"{stem}_cond.npy", np.float32(bpm_to_unit(bpm)))
+        np.save(in_dir / f"{stem}_genre.npy", genre_vec)
+        np.save(in_dir / f"{stem}_technique.npy", technique_vec)
+        np.save(in_dir / f"{stem}_bass_cond.npy", cond_vec)  # genre+technique 10-dim
         np.save(event_path, target)
         saved += 1
         stats["n_patches"] += 1
@@ -228,7 +274,7 @@ def collect_and_build(
     shard_indices: list[int] | None = None,
 ) -> dict:
     fs = HfFileSystem()
-    meta_cols = ["id", "instrument_numbers_sorted", "tempo", "duration"]
+    meta_cols = ["id", "instrument_numbers_sorted", "tempo", "duration", "genre"]
     if shard_indices is None:
         shard_indices = list(range(8))
     for si in shard_indices:
@@ -287,12 +333,17 @@ def collect_and_build(
         ids = meta["id"].to_pylist()
         insts = meta["instrument_numbers_sorted"].to_pylist()
         tempos = meta["tempo"].to_pylist()
+        try:
+            genres = meta["genre"].to_pylist()
+        except (KeyError, AttributeError):
+            genres = [None] * len(ids)
         del meta
 
         need_idx: list[int] = []
         for i, (id_, inst_list) in enumerate(zip(ids, insts)):
-            inst_list = list(inst_list or [])
-            if 33 not in inst_list and 34 not in inst_list:
+            inst_list = [int(x) for x in (inst_list or [])]
+            # 合意: 33–37 すべて対象
+            if not any(p in BASS_PROGRAMS for p in inst_list):
                 continue
             stats["meta_33or34"] += 1
             if id_ in existing_ids:
@@ -330,6 +381,7 @@ def collect_and_build(
                 id_=id_,
                 midi_bytes=midis[i],
                 tempo=tempos[i],
+                genre_str=genres[i] if genres else None,
                 input_root=input_root,
                 target_root=target_root,
                 midi_keep=midi_keep,

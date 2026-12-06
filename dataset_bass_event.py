@@ -1,4 +1,9 @@
-"""Bass イベント pairs Dataset（in=12: tonal11+bpm → target 4ch event）。"""
+"""Bass イベント pairs Dataset。
+
+input  : tonal11 + bpm1 = 12ch
+cond   : genre(6) + technique(4) = 10-dim → genre_proj に渡す
+target : (4,T,P) onset/delta/dur/vel
+"""
 
 from __future__ import annotations
 
@@ -7,6 +12,11 @@ from pathlib import Path
 import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset
+
+from makeData.event_schema import BASS_COND_DIM
+
+GENRE_DIM = 6
+TECHNIQUE_DIM = 4
 
 
 class BassEventPairDataset(Dataset):
@@ -20,22 +30,50 @@ class BassEventPairDataset(Dataset):
     def __len__(self) -> int:
         return len(self.files)
 
-    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+    def __getitem__(self, idx: int) -> tuple:
         tg_path = self.files[idx]
         rel = tg_path.relative_to(self.target_dir)
         stem = tg_path.name.replace("_bass_event.npy", "")
         in_dir = self.input_dir / rel.parent
+
         tonal = np.load(in_dir / f"{stem}_tonal.npy").astype(np.float32)
         h, w = int(tonal.shape[1]), int(tonal.shape[2])
+
+        # BPM
         bpm_path = in_dir / f"{stem}_cond.npy"
         if bpm_path.is_file():
             bpm_unit = float(np.asarray(np.load(bpm_path)).reshape(-1)[0])
         else:
             bpm_unit = 0.5
         bpm_map = np.full((1, h, w), np.float32(bpm_unit), dtype=np.float32)
-        x = np.concatenate([tonal, bpm_map], axis=0)
+
+        x = np.concatenate([tonal, bpm_map], axis=0)  # 12ch
+
+        # combined cond: bass_cond.npy (10-dim) が優先、なければ genre+technique を結合
+        cond_path = in_dir / f"{stem}_bass_cond.npy"
+        if cond_path.is_file():
+            cond = np.asarray(np.load(cond_path), dtype=np.float32).reshape(-1)
+        else:
+            genre_path = in_dir / f"{stem}_genre.npy"
+            technique_path = in_dir / f"{stem}_technique.npy"
+            g = (
+                np.asarray(np.load(genre_path), dtype=np.float32).reshape(-1)
+                if genre_path.is_file()
+                else np.zeros(GENRE_DIM, dtype=np.float32)
+            )
+            t = (
+                np.asarray(np.load(technique_path), dtype=np.float32).reshape(-1)
+                if technique_path.is_file()
+                else np.zeros(TECHNIQUE_DIM, dtype=np.float32)
+            )
+            cond = np.concatenate([g, t], axis=0)
+
         y = np.load(tg_path).astype(np.float32)
-        return torch.from_numpy(x), torch.from_numpy(y)
+        return (
+            torch.from_numpy(x),
+            torch.from_numpy(y),
+            torch.from_numpy(cond),
+        )
 
 
 def get_bass_event_dataloader(
