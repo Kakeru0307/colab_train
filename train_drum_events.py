@@ -61,7 +61,8 @@ def _save(
             "model_state_dict": model.state_dict(),
             "in_channels": in_ch,
             "out_channels": out_ch,
-            "model_type": "cvae" if cvae else "unet",
+            # 学習は use_film=True。推論側は cvae_film で読む。
+            "model_type": ("cvae_film" if cvae else "unet"),
             "role": "drum_kit",
             "epochs": int(epochs),
             "latent_dim": latent_dim,
