@@ -1,8 +1,8 @@
 """Bass イベント pairs Dataset。
 
-input  : tonal11 + bpm1 = 12ch
+input  : tonal11 + bpm1 = 12ch（tonal は onset から再構成。*_tonal.npy は読まない）
 cond   : genre(6) + technique(4) = 10-dim → genre_proj に渡す
-target : (4,T,P) onset/delta/dur/vel
+target : (4,T,P) onset/delta/dur/vel（ディスク上はノート一覧 (N,5) float32）
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 
 from makeData.event_schema import BASS_COND_DIM
+from util.event_codec import bass_event_to_tensor, root_skeleton_tonal
 
 GENRE_DIM = 6
 TECHNIQUE_DIM = 4
@@ -36,8 +37,9 @@ class BassEventPairDataset(Dataset):
         stem = tg_path.name.replace("_bass_event.npy", "")
         in_dir = self.input_dir / rel.parent
 
-        tonal = np.load(in_dir / f"{stem}_tonal.npy").astype(np.float32)
-        h, w = int(tonal.shape[1]), int(tonal.shape[2])
+        y = bass_event_to_tensor(np.load(tg_path))
+        tonal = root_skeleton_tonal(y)
+        h, w = int(y.shape[1]), int(y.shape[2])
 
         # BPM
         bpm_path = in_dir / f"{stem}_cond.npy"
@@ -68,7 +70,6 @@ class BassEventPairDataset(Dataset):
             )
             cond = np.concatenate([g, t], axis=0)
 
-        y = np.load(tg_path).astype(np.float32)
         return (
             torch.from_numpy(x),
             torch.from_numpy(y),

@@ -2,8 +2,14 @@
 
 1) pool parquet から prog 33–37 候補を列投影＋MIDI抽出
 2) 品質ゲート
-3) 8小節パッチの (4,T,P) target + ルート骨格 input
+3) 8小節パッチの target はノート一覧 (N,5) float32（slot, pitch, delta, dur, vel）
+   学習時に (4,T,128) へ戻す。入力 tonal は保存せず onset から再構成
 4) zip 化（Colab 渡し用）
+
+--max-songs あり（既定）:
+  prog 比率 fretless 7割 / slap 2割 / finger·pick 1割。
+  例: max_songs=10000 → 枠 7000 / 2000 / 1000。
+  （slap 母集団が薄ければその枠は満タン前に終わる。他枠へ移さない）
 """
 
 from __future__ import annotations
@@ -67,13 +73,27 @@ def _technique_onehot(prog: int) -> np.ndarray:
     vec[idx] = 1.0
     return vec
 from util.density_cond import bpm_to_unit
-from util.event_codec import bass_notes_from_instrument, encode_bass_notes
+from util.event_codec import (
+    bass_event_to_tensor,
+    bass_notes_from_instrument,
+    encode_bass_notes,
+    pack_bass_events,
+)
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_OUT = Path(r"c:\Users\kake0\github\研究\data_local\pairs\bass_event_lakh")
 
 
-def _pick_bass_instrument(midi: pm.PrettyMIDI) -> pm.Instrument | None:
+BASS_PROG_FRETLESS = frozenset({35})
+BASS_PROG_SLAP = frozenset({36, 37})
+BASS_PROG_COMMON = frozenset({33, 34})  # finger / pick
+BASS_PROG_RARE = BASS_PROG_FRETLESS | BASS_PROG_SLAP
+
+def _pick_bass_instrument(
+    midi: pm.PrettyMIDI,
+    *,
+    prefer_programs: frozenset[int] | None = None,
+) -> pm.Instrument | None:
     cands: list[pm.Instrument] = []
     for inst in midi.instruments:
         if inst.is_drum:
@@ -82,6 +102,10 @@ def _pick_bass_instrument(midi: pm.PrettyMIDI) -> pm.Instrument | None:
             cands.append(inst)
     if not cands:
         return None
+    if prefer_programs:
+        preferred = [i for i in cands if int(i.program) in prefer_programs]
+        if preferred:
+            cands = preferred
     # ノート数最大の1本
     cands.sort(key=lambda i: len(i.notes), reverse=True)
     return cands[0]
@@ -125,34 +149,53 @@ def _estimate_bpm(midi: pm.PrettyMIDI) -> float:
     return 120.0
 
 
-def _root_skeleton_tonal(notes_enc: np.ndarray) -> np.ndarray:
-    """target onset から拍頭ルート骨格（cat4=bass）を雑に作る。"""
-    # tonal (11,T,P)
-    tonal = np.zeros((11, PATCH_SLOTS, 128), dtype=np.float32)
-    cat = 4  # bass category
-    onset = notes_enc[0]
-    for s in range(0, PATCH_SLOTS, 4):  # 拍頭
-        window = onset[s : s + 4]
-        if not window.any():
+def _rewrite_sparse_event(event_path: Path, tonal_path: Path) -> None:
+    """密な (4,T,128) をノート一覧へ置換し、対の tonal を消す。"""
+    dense = np.load(event_path)
+    if getattr(dense, "ndim", 0) != 3:
+        return
+    packed = pack_bass_events(bass_event_to_tensor(dense))
+    del dense
+    tmp = event_path.with_name(event_path.name + ".writing.npy")
+    np.save(tmp, packed)
+    tmp.replace(event_path)
+    tonal_path.unlink(missing_ok=True)
+
+
+def _compact_existing_dense(input_root: Path, target_root: Path) -> int:
+    """再開時、既にある密な bass_event をノート一覧にして空きを戻す。"""
+    if not target_root.is_dir():
+        return 0
+    n = 0
+    for event_path in target_root.rglob("*_bass_event.npy"):
+        if event_path.name.endswith(".writing.npy"):
             continue
-        # first onset pitch in window
-        flat = np.argwhere(window > 0.5)
-        if len(flat) == 0:
+        head = np.load(event_path)
+        is_dense = getattr(head, "ndim", 0) == 3
+        del head
+        if not is_dense:
             continue
-        local_t, p = int(flat[0][0]), int(flat[0][1])
-        tonal[cat, s, p] = 1.0
-    return tonal
+        rel = event_path.relative_to(target_root)
+        stem = event_path.name.replace("_bass_event.npy", "")
+        tonal_path = input_root / rel.parent / f"{stem}_tonal.npy"
+        _rewrite_sparse_event(event_path, tonal_path)
+        n += 1
+    if n:
+        print(f"[compact] dense float grid → note list: {n}", flush=True)
+    return n
 
 
 def _song_already_built(input_root: Path, target_root: Path, song_id: str) -> bool:
-    """既存曲はスキップ（tonal と bass_event が1組以上ある）。"""
+    """既存曲はスキップ（bass_event と cond が1組以上ある）。"""
     in_dir = input_root / song_id
     tg_dir = target_root / song_id
     if not in_dir.is_dir() or not tg_dir.is_dir():
         return False
-    for tonal in in_dir.glob("*_tonal.npy"):
-        stem = tonal.name.replace("_tonal.npy", "")
-        if (tg_dir / f"{stem}_bass_event.npy").is_file():
+    for event in tg_dir.glob("*_bass_event.npy"):
+        if event.name.endswith(".writing.npy"):
+            continue
+        stem = event.name.replace("_bass_event.npy", "")
+        if (in_dir / f"{stem}_bass_cond.npy").is_file() or (in_dir / f"{stem}_cond.npy").is_file():
             return True
     return False
 
@@ -197,6 +240,7 @@ def _process_one_song(
     midi_keep: Path,
     keep_midi: bool,
     stats: dict,
+    prefer_programs: frozenset[int] | None = None,
 ) -> str:
     """成功なら 'ok'、失敗なら理由文字列。"""
     song_id = f"bass_{id_}"
@@ -207,7 +251,7 @@ def _process_one_song(
         stats["gate_fail"]["parse"] += 1
         return "parse"
     stats["parsed_ok"] += 1
-    bass = _pick_bass_instrument(midi)
+    bass = _pick_bass_instrument(midi, prefer_programs=prefer_programs)
     if bass is None:
         stats["gate_fail"]["no_bass_track"] += 1
         return "no_bass_track"
@@ -234,7 +278,7 @@ def _process_one_song(
         if len(notes) < 4:
             continue
         target = encode_bass_notes(notes, start_slot=start, n_slots=PATCH_SLOTS)
-        tonal = _root_skeleton_tonal(target)
+        packed = pack_bass_events(target)
         in_dir = input_root / song_id
         tg_dir = target_root / song_id
         in_dir.mkdir(parents=True, exist_ok=True)
@@ -242,22 +286,29 @@ def _process_one_song(
         stem = f"bar{start:04d}"
         tonal_path = in_dir / f"{stem}_tonal.npy"
         event_path = tg_dir / f"{stem}_bass_event.npy"
-        if tonal_path.is_file() and event_path.is_file():
+        if event_path.is_file():
+            head = np.load(event_path)
+            is_dense = getattr(head, "ndim", 0) == 3
+            del head
+            if is_dense:
+                _rewrite_sparse_event(event_path, tonal_path)
+            elif tonal_path.is_file():
+                tonal_path.unlink(missing_ok=True)
             saved += 1
             stats["n_patches"] += 1
             continue
-        try:
-            np.save(tonal_path, tonal)
-        except OSError as exc:
-            raise OSError(
-                f"ディスク不足などで保存失敗: {tonal_path} ({exc}). "
-                "不要データを消すか max-songs を下げて再実行。"
-            ) from exc
         np.save(in_dir / f"{stem}_cond.npy", np.float32(bpm_to_unit(bpm)))
         np.save(in_dir / f"{stem}_genre.npy", genre_vec)
         np.save(in_dir / f"{stem}_technique.npy", technique_vec)
         np.save(in_dir / f"{stem}_bass_cond.npy", cond_vec)  # genre+technique 10-dim
-        np.save(event_path, target)
+        try:
+            np.save(event_path, packed)
+        except OSError as exc:
+            raise OSError(
+                f"ディスク不足などで保存失敗: {event_path} ({exc}). "
+                "不要データを消すか max-songs を下げて再実行。"
+            ) from exc
+        tonal_path.unlink(missing_ok=True)
         saved += 1
         stats["n_patches"] += 1
 
@@ -272,12 +323,40 @@ def _process_one_song(
     return "no_patch"
 
 
+def _quota_caps(
+    max_songs: int,
+    *,
+    cap_fretless: int | None,
+    cap_slap: int | None,
+    cap_common: int | None,
+) -> dict[str, int]:
+    """文どおり 7:2:1 → fretless / slap / finger·pick。他枠へ振り替えない。"""
+    if cap_fretless is None and cap_slap is None and cap_common is None:
+        n_f = int(round(max_songs * 0.7))
+        n_s = int(round(max_songs * 0.2))
+        n_c = int(max_songs) - n_f - n_s  # 端数は 1割側
+        return {"fretless": n_f, "slap": n_s, "common": n_c}
+    n_f = int(cap_fretless if cap_fretless is not None else int(round(max_songs * 0.7)))
+    n_s = int(cap_slap if cap_slap is not None else int(round(max_songs * 0.2)))
+    n_c = int(
+        cap_common
+        if cap_common is not None
+        else max(0, int(max_songs) - n_f - n_s)
+    )
+    if n_f + n_s + n_c <= 0:
+        raise ValueError("quota caps sum must be > 0")
+    return {"fretless": n_f, "slap": n_s, "common": n_c}
+
+
 def collect_and_build(
     pairs_dir: Path,
     *,
     max_songs: int | None = None,
     keep_midi: bool = False,
     shard_indices: list[int] | None = None,
+    cap_fretless: int | None = None,
+    cap_slap: int | None = None,
+    cap_common: int | None = None,
 ) -> dict:
     fs = HfFileSystem()
     meta_cols = ["id", "instrument_numbers_sorted", "tempo", "duration", "genre"]
@@ -302,6 +381,7 @@ def collect_and_build(
     if keep_midi:
         midi_keep.mkdir(parents=True, exist_ok=True)
 
+    _compact_existing_dense(input_root, target_root)
     existing_ids = _load_existing_raw_ids(input_root, target_root)
     fail_path = pairs_dir / "gate_fail_ids.txt"
     fail_ids = _load_fail_ids(fail_path)
@@ -311,11 +391,36 @@ def collect_and_build(
         flush=True,
     )
 
+    if max_songs is not None:
+        caps = _quota_caps(
+            max_songs,
+            cap_fretless=cap_fretless,
+            cap_slap=cap_slap,
+            cap_common=cap_common,
+        )
+        phases: list[tuple[str, frozenset[int], str]] = [
+            ("fretless_35", BASS_PROG_FRETLESS, "fretless"),
+            ("slap_36_37", BASS_PROG_SLAP, "slap"),
+            ("common_33_34", BASS_PROG_COMMON, "common"),
+        ]
+    else:
+        caps = {"fretless": 10**9, "slap": 10**9, "common": 10**9}
+        phases = [("all_33_37", frozenset(BASS_PROGRAMS), "all")]
+
+    bucket_ok = {"fretless": 0, "slap": 0, "common": 0, "all": 0}
+
     stats: dict = {
         "mode": "bass_event_lakh",
-        "meta_33or34": 0,
+        "max_songs": max_songs,
+        "quota": {
+            "caps": caps if max_songs else None,
+            "note": "7:2:1 fretless/slap/finger-pick; max=10000 → 7000/2000/1000",
+        },
+        "phases": [name for name, _, _ in phases],
+        "meta_candidates": 0,
         "parsed_ok": 0,
         "gated_ok": int(len(existing_ids)),
+        "gated_by_bucket": dict(bucket_ok),
         "skipped_existing": int(len(existing_ids)),
         "skipped_fail": 0,
         "n_patches": 0,
@@ -326,88 +431,120 @@ def collect_and_build(
         "shard_indices": list(shard_indices),
     }
 
-    for si, path in shards:
-        if max_songs is not None and stats["gated_ok"] >= max_songs:
-            break
-        print(f"shard {si}/7 meta ...", flush=True)
-        # 1) メタだけ（midi列は読まない）
-        meta = pq.read_table(
-            f"hf://{path}",
-            columns=meta_cols,
-            filesystem=fs,
-        )
-        ids = meta["id"].to_pylist()
-        insts = meta["instrument_numbers_sorted"].to_pylist()
-        tempos = meta["tempo"].to_pylist()
-        try:
-            genres = meta["genre"].to_pylist()
-        except (KeyError, AttributeError):
-            genres = [None] * len(ids)
-        del meta
-
-        need_idx: list[int] = []
-        for i, (id_, inst_list) in enumerate(zip(ids, insts)):
-            inst_list = [int(x) for x in (inst_list or [])]
-            # 合意: 33–37 すべて対象
-            if not any(p in BASS_PROGRAMS for p in inst_list):
-                continue
-            stats["meta_33or34"] += 1
-            if id_ in existing_ids:
-                continue
-            if id_ in fail_ids:
-                stats["skipped_fail"] += 1
-                continue
-            need_idx.append(i)
-
-        if not need_idx:
-            stats["shards_midi_skipped"] += 1
-            print(f"shard {si}/7 midi SKIP (新規0)", flush=True)
+    for phase_name, allow_progs, bucket in phases:
+        if bucket != "all" and bucket_ok[bucket] >= caps[bucket]:
+            print(f"=== skip phase {phase_name} (cap {caps[bucket]} filled)", flush=True)
             continue
-
-        # 2) 初回と同じ hf:// 一括読み（row-group の fs.open は HF でハングしやすかった）
-        print(f"shard {si}/7 midi load need={len(need_idx)} ...", flush=True)
-        stats["shards_midi_fetched"] += 1
-        midi_table = pq.read_table(
-            f"hf://{path}",
-            columns=["midi"],
-            filesystem=fs,
+        print(
+            f"=== phase {phase_name} allow={sorted(allow_progs)} "
+            f"bucket={bucket_ok.get(bucket, 0)}"
+            + (f"/{caps[bucket]}" if max_songs is not None and bucket != "all" else "")
+            + f" total_gated={stats['gated_ok']}",
+            flush=True,
         )
-        midis = midi_table["midi"].to_pylist()
-        del midi_table
-        print(f"shard {si}/7 midi loaded, process {len(need_idx)}", flush=True)
-
-        new_ok = 0
-        for n, i in enumerate(need_idx):
+        for si, path in shards:
+            if bucket != "all" and bucket_ok[bucket] >= caps[bucket]:
+                break
             if max_songs is not None and stats["gated_ok"] >= max_songs:
                 break
-            id_ = ids[i]
-            if id_ in existing_ids or id_ in fail_ids:
-                continue
-            status = _process_one_song(
-                id_=id_,
-                midi_bytes=midis[i],
-                tempo=tempos[i],
-                genre_str=genres[i] if genres else None,
-                input_root=input_root,
-                target_root=target_root,
-                midi_keep=midi_keep,
-                keep_midi=keep_midi,
-                stats=stats,
+            print(f"shard {si}/7 meta [{phase_name}] ...", flush=True)
+            meta = pq.read_table(
+                f"hf://{path}",
+                columns=meta_cols,
+                filesystem=fs,
             )
-            if status == "ok":
-                existing_ids.add(id_)
-                new_ok += 1
-            else:
-                fail_ids.add(id_)
-                _append_fail_id(fail_path, id_)
-            if n == 0 or (n + 1) % 25 == 0 or (n + 1) == len(need_idx):
-                print(
-                    f"  shard{si} {n+1}/{len(need_idx)} "
-                    f"new_ok={new_ok} fail_total={len(fail_ids)} last={status}",
-                    flush=True,
-                )
-        del midis
+            ids = meta["id"].to_pylist()
+            insts = meta["instrument_numbers_sorted"].to_pylist()
+            tempos = meta["tempo"].to_pylist()
+            try:
+                genres = meta["genre"].to_pylist()
+            except (KeyError, AttributeError):
+                genres = [None] * len(ids)
+            del meta
 
+            need_idx: list[int] = []
+            for i, (id_, inst_list) in enumerate(zip(ids, insts)):
+                inst_list = [int(x) for x in (inst_list or [])]
+                if not any(p in allow_progs for p in inst_list):
+                    continue
+                stats["meta_candidates"] += 1
+                if id_ in existing_ids:
+                    continue
+                if id_ in fail_ids:
+                    stats["skipped_fail"] += 1
+                    continue
+                need_idx.append(i)
+
+            if not need_idx:
+                stats["shards_midi_skipped"] += 1
+                print(f"shard {si}/7 midi SKIP [{phase_name}] (新規0)", flush=True)
+                continue
+
+            print(
+                f"shard {si}/7 midi load [{phase_name}] need={len(need_idx)} ...",
+                flush=True,
+            )
+            stats["shards_midi_fetched"] += 1
+            midi_table = pq.read_table(
+                f"hf://{path}",
+                columns=["midi"],
+                filesystem=fs,
+            )
+            midis = midi_table["midi"].to_pylist()
+            del midi_table
+            print(
+                f"shard {si}/7 midi loaded [{phase_name}], process {len(need_idx)}",
+                flush=True,
+            )
+
+            new_ok = 0
+            for n, i in enumerate(need_idx):
+                if bucket != "all" and bucket_ok[bucket] >= caps[bucket]:
+                    break
+                if max_songs is not None and stats["gated_ok"] >= max_songs:
+                    break
+                id_ = ids[i]
+                if id_ in existing_ids or id_ in fail_ids:
+                    continue
+                status = _process_one_song(
+                    id_=id_,
+                    midi_bytes=midis[i],
+                    tempo=tempos[i],
+                    genre_str=genres[i] if genres else None,
+                    input_root=input_root,
+                    target_root=target_root,
+                    midi_keep=midi_keep,
+                    keep_midi=keep_midi,
+                    stats=stats,
+                    prefer_programs=allow_progs,
+                )
+                if status == "ok":
+                    existing_ids.add(id_)
+                    new_ok += 1
+                    bucket_ok[bucket] = bucket_ok.get(bucket, 0) + 1
+                else:
+                    # 今の枠で落ちても、後続枠の prog があれば再試行
+                    inst_here = [int(x) for x in (insts[i] or [])]
+                    later: set[int] = set()
+                    if bucket == "fretless":
+                        later = set(BASS_PROG_SLAP | BASS_PROG_COMMON)
+                    elif bucket == "slap":
+                        later = set(BASS_PROG_COMMON)
+                    can_retry = bool(later) and any(p in later for p in inst_here)
+                    if not can_retry:
+                        fail_ids.add(id_)
+                        _append_fail_id(fail_path, id_)
+                if n == 0 or (n + 1) % 25 == 0 or (n + 1) == len(need_idx):
+                    print(
+                        f"  shard{si}[{phase_name}] {n+1}/{len(need_idx)} "
+                        f"new_ok={new_ok} bucket={bucket_ok.get(bucket, 0)} "
+                        f"gated={stats['gated_ok']} fail_total={len(fail_ids)} "
+                        f"last={status}",
+                        flush=True,
+                    )
+            del midis
+
+    stats["gated_by_bucket"] = {k: int(v) for k, v in bucket_ok.items() if v or k != "all"}
     stats["gate_fail"] = dict(stats["gate_fail"])
     (pairs_dir / "manifest.json").write_text(
         json.dumps(stats, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -432,6 +569,24 @@ def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--pairs-dir", type=Path, default=DEFAULT_OUT)
     p.add_argument("--max-songs", type=int, default=None)
+    p.add_argument(
+        "--cap-fretless",
+        type=int,
+        default=None,
+        help="fretless(35) 絶対枠（省略時は max_songs×7割）",
+    )
+    p.add_argument(
+        "--cap-slap",
+        type=int,
+        default=None,
+        help="slap(36–37) 絶対枠（省略時は max_songs×2割）",
+    )
+    p.add_argument(
+        "--cap-common",
+        type=int,
+        default=None,
+        help="finger/pick(33–34) 絶対枠（省略時は max_songs×1割）",
+    )
     p.add_argument("--zip-out", type=Path, default=None)
     p.add_argument("--skip-build", action="store_true")
     p.add_argument(
@@ -455,6 +610,9 @@ def main() -> None:
             max_songs=args.max_songs,
             keep_midi=args.keep_midi,
             shard_indices=shard_indices,
+            cap_fretless=args.cap_fretless,
+            cap_slap=args.cap_slap,
+            cap_common=args.cap_common,
         )
     zip_path = args.zip_out or (args.pairs_dir.parent / "bass_event_lakh.zip")
     zip_pairs(args.pairs_dir, zip_path)

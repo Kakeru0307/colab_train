@@ -350,6 +350,76 @@ def encode_bass_notes(
     return out
 
 
+def pack_bass_events(tensor: np.ndarray) -> np.ndarray:
+    """(4,T,128) → (N,5) float32。列は slot, pitch, delta, dur, vel。
+
+    onset が立っているマスだけ残す。delta / dur / vel はテンソル上の float32 をそのままコピーする。
+    """
+    arr = np.asarray(tensor, dtype=np.float32)
+    ss, pp = np.nonzero(arr[BASS_ONSET_CH] > 0.5)
+    packed = np.empty((int(ss.shape[0]), 5), dtype=np.float32)
+    if ss.shape[0] == 0:
+        return packed
+    packed[:, 0] = ss.astype(np.float32)
+    packed[:, 1] = pp.astype(np.float32)
+    packed[:, 2] = arr[BASS_DELTA_CH, ss, pp]
+    packed[:, 3] = arr[BASS_DUR_CH, ss, pp]
+    packed[:, 4] = arr[BASS_VEL_CH, ss, pp]
+    return packed
+
+
+def unpack_bass_events(
+    packed: np.ndarray,
+    *,
+    n_slots: int = PATCH_SLOTS,
+) -> np.ndarray:
+    """(N,5) → (4,T,128) float32。onset は 1、残り3列は保存値のまま。"""
+    arr = np.asarray(packed, dtype=np.float32)
+    out = np.zeros((BASS_EVENT_CHANNELS, int(n_slots), 128), dtype=np.float32)
+    if arr.size == 0:
+        return out
+    if arr.ndim != 2 or arr.shape[1] != 5:
+        raise ValueError(f"bass event notes must be (N,5), got {arr.shape}")
+    slots = arr[:, 0].astype(np.int32)
+    pitches = arr[:, 1].astype(np.int32)
+    ok = (slots >= 0) & (slots < int(n_slots)) & (pitches >= 0) & (pitches < 128)
+    slots = slots[ok]
+    pitches = pitches[ok]
+    kept = arr[ok]
+    out[BASS_ONSET_CH, slots, pitches] = np.float32(1.0)
+    out[BASS_DELTA_CH, slots, pitches] = kept[:, 2]
+    out[BASS_DUR_CH, slots, pitches] = kept[:, 3]
+    out[BASS_VEL_CH, slots, pitches] = kept[:, 4]
+    return out
+
+
+def bass_event_to_tensor(arr: np.ndarray) -> np.ndarray:
+    """保存形を学習テンソル (4,T,128) float32 にする。密な旧ファイルも読む。"""
+    raw = np.asarray(arr)
+    if raw.ndim == 3 and int(raw.shape[0]) == BASS_EVENT_CHANNELS:
+        return raw.astype(np.float32, copy=False)
+    if raw.ndim == 2 and int(raw.shape[1]) == 5:
+        return unpack_bass_events(raw)
+    raise ValueError(f"unexpected bass event shape {raw.shape}")
+
+
+def root_skeleton_tonal(notes_enc: np.ndarray) -> np.ndarray:
+    """target onset から拍頭ルート骨格（cat4=bass）を作る。"""
+    tonal = np.zeros((11, PATCH_SLOTS, 128), dtype=np.float32)
+    cat = 4  # bass category
+    onset = notes_enc[0]
+    for s in range(0, PATCH_SLOTS, 4):
+        window = onset[s : s + 4]
+        if not window.any():
+            continue
+        flat = np.argwhere(window > 0.5)
+        if len(flat) == 0:
+            continue
+        p = int(flat[0][1])
+        tonal[cat, s, p] = 1.0
+    return tonal
+
+
 def decode_bass_tensor(
     tensor: np.ndarray,
     *,
