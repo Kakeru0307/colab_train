@@ -241,15 +241,25 @@ class FiLMCVAEUNet(nn.Module):
         latent_dim: int = DEFAULT_LATENT_DIM,
         encoder: str = DEFAULT_ENCODER,
         encoder_weights: str | None = None,
+        genre_dim: int = 0,
     ) -> None:
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
         self.latent_dim = latent_dim
+        self.genre_dim = int(genre_dim)
 
         self.posterior = PosteriorEncoder(
             in_channels=in_channels + out_channels, latent_dim=latent_dim
         )
+        # genre_vec → z 空間（AdaIN / skip gate に加算）
+        self.genre_proj: nn.Module | None
+        if self.genre_dim > 0:
+            self.genre_proj = nn.Linear(self.genre_dim, latent_dim)
+            nn.init.zeros_(self.genre_proj.weight)
+            nn.init.zeros_(self.genre_proj.bias)
+        else:
+            self.genre_proj = None
         # デコーダ入力は x のみ（CVAEUNet と異なり latent_dim を足さない）
         self.decoder = smp.Unet(
             encoder_name=encoder,
@@ -350,16 +360,25 @@ class FiLMCVAEUNet(nn.Module):
         decoder_output = self.decoder.decoder(features)  # smp>=0.5: list 1本
         return self.decoder.segmentation_head(decoder_output)
 
+    def _apply_genre(self, z: torch.Tensor, genre: torch.Tensor | None) -> torch.Tensor:
+        if genre is None or self.genre_proj is None:
+            return z
+        g = genre.to(device=z.device, dtype=z.dtype)
+        if g.dim() == 1:
+            g = g.unsqueeze(0)
+        return z + self.genre_proj(g)
+
     def forward(
         self,
         x: torch.Tensor,
         y: torch.Tensor,
         x_dec: torch.Tensor | None = None,
+        genre: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """学習時フォワード。x_dec を指定するとデコーダに渡す骨格をマスクできる。"""
         mu, logvar = self.posterior(x, y)
         z = self.reparameterize(mu, logvar)
-        self._z_current = z
+        self._z_current = self._apply_genre(z, genre)
         try:
             out = self._gated_decoder_forward(x if x_dec is None else x_dec)
         finally:
@@ -372,11 +391,12 @@ class FiLMCVAEUNet(nn.Module):
         *,
         z: torch.Tensor | None = None,
         temperature: float = 1.0,
+        genre: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """推論用: z ~ N(0, I) からサンプリングして生成する。"""
         if z is None:
             z = torch.randn(x.shape[0], self.latent_dim, device=x.device) * temperature
-        self._z_current = z
+        self._z_current = self._apply_genre(z, genre)
         try:
             out = self._gated_decoder_forward(x)
         finally:
@@ -391,10 +411,19 @@ def build_cvae(
     encoder: str = DEFAULT_ENCODER,
     encoder_weights: str | None = None,
     use_film: bool = False,
+    genre_dim: int = 0,
 ) -> CVAEUNet | FiLMCVAEUNet:
     """CVAE を構築する。use_film=True で FiLMCVAEUNet を返す。"""
-    cls = FiLMCVAEUNet if use_film else CVAEUNet
-    return cls(
+    if use_film:
+        return FiLMCVAEUNet(
+            in_channels=in_channels,
+            out_channels=out_channels,
+            latent_dim=latent_dim,
+            encoder=encoder,
+            encoder_weights=encoder_weights,
+            genre_dim=genre_dim,
+        )
+    return CVAEUNet(
         in_channels=in_channels,
         out_channels=out_channels,
         latent_dim=latent_dim,
