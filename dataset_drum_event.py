@@ -50,7 +50,7 @@ class DrumEventPairDataset(Dataset):
         feel_map_path = in_dir / f"{stem}_time_feel_map.npy"
         feel_path = in_dir / f"{stem}_time_feel.npy"
         # 旧 *_beat_map.npy（12ch）は拒否（time_feel4 再生成が必要）
-        beat_map_path = in_dir / f"{stem}_beat_map.npy
+        beat_map_path = in_dir / f"{stem}_beat_map.npy"
         beat_path = in_dir / f"{stem}_beat.npy"
         if feel_map_path.is_file():
             feel_map = np.load(feel_map_path).astype(np.float32)
@@ -64,7 +64,7 @@ class DrumEventPairDataset(Dataset):
             feel_map = make_time_feel_onehot_map(feel_id, height=h, width=w)
         elif beat_map_path.is_file() or beat_path.is_file():
             raise ValueError(
-                f"旧 beat_*（12箱）を検出: {in_dir / stem}_beat* "
+                f"旧 beat_*（12箱）を検出: {in_dir}/{stem}_beat* "
                 "→ time_feel4 で pairs 再生成が必要"
             )
         else:
