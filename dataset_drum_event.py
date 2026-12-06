@@ -1,8 +1,9 @@
 """Drum kit24 pairs Dataset。
 
 input : tonal11 + bpm1 + time_feel4 + density1 + fill1 = 18ch
+  （tonal はゼロ生成。*_tonal / *_bpm_map / *_time_feel_map は不要）
 genre  : 6-dim（*_genre.npy）→ genre_proj
-target : (24,T,P) kit
+target : (24,T,P) kit（ディスク上はヒット一覧 (N,3) float32）
 幅は z（CVAE）。BEAT_TYPES 12 は使わない。
 """
 
@@ -14,6 +15,7 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset
 
+from util.event_codec import drum_kit_to_tensor
 from util.time_feel_from_midi import TIME_FEEL_DIM, make_time_feel_onehot_map
 
 GENRE_DIM = 6
@@ -40,11 +42,16 @@ class DrumEventPairDataset(Dataset):
         stem = tg_path.name.replace("_drum_kit.npy", "")
         in_dir = self.input_dir / rel.parent
 
-        tonal = np.load(in_dir / f"{stem}_tonal.npy").astype(np.float32)
-        h, w = int(tonal.shape[1]), int(tonal.shape[2])
+        y = drum_kit_to_tensor(np.load(tg_path))
+        h, w = int(y.shape[1]), int(y.shape[2])
+        tonal = np.zeros((11, h, w), dtype=np.float32)
 
         bpm_path = in_dir / f"{stem}_cond.npy"
-        bpm_unit = float(np.asarray(np.load(bpm_path)).reshape(-1)[0])
+        bpm_unit = (
+            float(np.asarray(np.load(bpm_path)).reshape(-1)[0])
+            if bpm_path.is_file()
+            else 0.5
+        )
         bpm_map = np.full((1, h, w), np.float32(bpm_unit), dtype=np.float32)
 
         feel_map_path = in_dir / f"{stem}_time_feel_map.npy"
@@ -97,7 +104,6 @@ class DrumEventPairDataset(Dataset):
         else:
             genre = np.zeros(GENRE_DIM, dtype=np.float32)
 
-        y = np.load(tg_path).astype(np.float32)
         # soft vel → 学習は onset 二値 + 値をターゲットに（BCE は >0）
         return (
             torch.from_numpy(x),

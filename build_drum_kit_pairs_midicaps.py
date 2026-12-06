@@ -2,7 +2,8 @@
 
 is_drum トラックのみ。fill=0 固定。genre は MidiCaps タグ。
 time_feel は MIDI から 4値（straight_8/16, swing, half）。BEAT_TYPES 12 は使わない。
-幅は z（CVAE）。既定 max_patches=2000（GMD を潰さないため）。
+幅は z（CVAE）。既定 max_patches=3200（GMD と同程度。疎保存でディスクを抑える）。
+target はヒット一覧 (N,3)。*_tonal / *_bpm_map / *_time_feel_map は書かない。
 """
 
 from __future__ import annotations
@@ -18,12 +19,11 @@ import pyarrow.parquet as pq
 from huggingface_hub import HfFileSystem
 
 from makeData.event_schema import PATCH_SLOTS
-from util.density_cond import bpm_to_unit, make_bpm_cond_map
-from util.event_codec import encode_drum_kit24
+from util.density_cond import bpm_to_unit
+from util.event_codec import encode_drum_kit24, pack_drum_kit24
 from util.time_feel_from_midi import (
     TIME_FEEL_TYPES,
     infer_time_feel_for_patch,
-    make_time_feel_onehot_map,
     time_feel_to_id,
 )
 
@@ -77,7 +77,7 @@ def _has_drum(midi: pm.PrettyMIDI) -> bool:
 def build_pairs(
     pairs_dir: Path,
     *,
-    max_patches: int = 2000,
+    max_patches: int = 3200,
     min_hits: int = 8,
     seed: int = 42,
     shard_indices: list[int] | None = None,
@@ -175,28 +175,21 @@ def build_pairs(
                 )
                 feel_id = time_feel_to_id(feel)
                 feel_hist[feel] = int(feel_hist.get(feel, 0)) + 1
-                tonal = np.zeros((11, PATCH_SLOTS, 128), dtype=np.float32)
-                bpm_map = make_bpm_cond_map(bpm, height=PATCH_SLOTS, width=128)
-                feel_map = make_time_feel_onehot_map(
-                    feel_id, height=PATCH_SLOTS, width=128
-                )
                 density = np.float32(min(1.0, n_hits / max(1, PATCH_SLOTS)))
                 fill = np.float32(0.0)
+                packed = pack_drum_kit24(target)
 
                 in_dir = input_root / song_id
                 tg_dir = target_root / song_id
                 in_dir.mkdir(parents=True, exist_ok=True)
                 tg_dir.mkdir(parents=True, exist_ok=True)
                 stem = f"bar{start:04d}"
-                np.save(in_dir / f"{stem}_tonal.npy", tonal)
                 np.save(in_dir / f"{stem}_cond.npy", np.float32(bpm_to_unit(bpm)))
-                np.save(in_dir / f"{stem}_bpm_map.npy", bpm_map)
                 np.save(in_dir / f"{stem}_time_feel.npy", np.int64(feel_id))
-                np.save(in_dir / f"{stem}_time_feel_map.npy", feel_map)
                 np.save(in_dir / f"{stem}_genre.npy", genre_vec)
                 np.save(in_dir / f"{stem}_density.npy", density)
                 np.save(in_dir / f"{stem}_fill.npy", fill)
-                np.save(tg_dir / f"{stem}_drum_kit.npy", target)
+                np.save(tg_dir / f"{stem}_drum_kit.npy", packed)
                 saved += 1
                 stats["n_patches"] += 1
             if saved:
@@ -211,7 +204,7 @@ def build_pairs(
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--pairs-dir", type=Path, default=DEFAULT_OUT)
-    p.add_argument("--max-patches", type=int, default=2000)
+    p.add_argument("--max-patches", type=int, default=3200)
     p.add_argument("--min-hits", type=int, default=8)
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args()

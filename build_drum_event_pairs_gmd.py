@@ -1,7 +1,8 @@
 """GMD midionly → Drum kit24 pairs。
 
 input : tonal11 + BPM1 + time_feel4 + density1 + fill1 = 18ch
-target: (24,T,128) kit remap
+  （tonal は学習時ゼロ生成。*_tonal / *_bpm_map / *_time_feel_map は書かない）
+target: ディスクはヒット一覧 (N,3) float32（kit, slot, vel）。学習時 (24,T,128) へ戻す
 genre_vec(6) → *_genre.npy（genre_proj）
 幅は z（CVAE）。
 
@@ -21,12 +22,11 @@ import numpy as np
 import pretty_midi as pm
 
 from makeData.event_schema import PATCH_SLOTS
-from util.density_cond import bpm_to_unit, make_bpm_cond_map
-from util.event_codec import encode_drum_kit24
+from util.density_cond import bpm_to_unit
+from util.event_codec import encode_drum_kit24, pack_drum_kit24
 from util.time_feel_from_midi import (
     TIME_FEEL_TYPES,
     infer_time_feel_for_patch,
-    make_time_feel_onehot_map,
     time_feel_to_id,
 )
 
@@ -139,28 +139,21 @@ def build_pairs(
             )
             feel_id = time_feel_to_id(feel)
             feel_hist[feel] = int(feel_hist.get(feel, 0)) + 1
-            tonal = np.zeros((11, PATCH_SLOTS, 128), dtype=np.float32)
-            bpm_map = make_bpm_cond_map(bpm, height=PATCH_SLOTS, width=128)
-            feel_map = make_time_feel_onehot_map(
-                feel_id, height=PATCH_SLOTS, width=128
-            )
             density = np.float32(min(1.0, n_hits / max(1, PATCH_SLOTS)))
             fill = np.float32(1.0 if is_fill else 0.0)
+            packed = pack_drum_kit24(target)
 
             in_dir = input_root / song_id
             tg_dir = target_root / song_id
             in_dir.mkdir(parents=True, exist_ok=True)
             tg_dir.mkdir(parents=True, exist_ok=True)
             stem = f"bar{start:04d}"
-            np.save(in_dir / f"{stem}_tonal.npy", tonal)
             np.save(in_dir / f"{stem}_cond.npy", np.float32(bpm_to_unit(bpm)))
-            np.save(in_dir / f"{stem}_bpm_map.npy", bpm_map)
             np.save(in_dir / f"{stem}_time_feel.npy", np.int64(feel_id))
-            np.save(in_dir / f"{stem}_time_feel_map.npy", feel_map)
             np.save(in_dir / f"{stem}_genre.npy", genre_vec)
             np.save(in_dir / f"{stem}_density.npy", density)
             np.save(in_dir / f"{stem}_fill.npy", fill)
-            np.save(tg_dir / f"{stem}_drum_kit.npy", target)
+            np.save(tg_dir / f"{stem}_drum_kit.npy", packed)
             saved += 1
             stats["n_patches"] += 1
             if is_fill:

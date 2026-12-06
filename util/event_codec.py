@@ -157,6 +157,61 @@ def encode_drum_kit24(
     return out, n_hits
 
 
+def pack_drum_kit24(tensor: np.ndarray) -> np.ndarray:
+    """(24,T,128) → (N,3) float32。列は kit, slot, vel。
+
+    ヒットは幅0列に集約されている前提。vel はテンソル上の float32 をそのまま。
+    """
+    arr = np.asarray(tensor, dtype=np.float32)
+    if arr.ndim != 3 or int(arr.shape[0]) != N_DRUM_KIT:
+        raise ValueError(f"drum kit must be ({N_DRUM_KIT},T,128), got {arr.shape}")
+    kits, slots = np.nonzero(arr[:, :, 0] > 0.0)
+    packed = np.empty((int(kits.shape[0]), 3), dtype=np.float32)
+    if kits.shape[0] == 0:
+        return packed
+    packed[:, 0] = kits.astype(np.float32)
+    packed[:, 1] = slots.astype(np.float32)
+    packed[:, 2] = arr[kits, slots, 0]
+    return packed
+
+
+def unpack_drum_kit24(
+    packed: np.ndarray,
+    *,
+    n_slots: int = PATCH_SLOTS,
+) -> np.ndarray:
+    """(N,3) → (24,T,128) float32。vel は幅0列へ。"""
+    arr = np.asarray(packed, dtype=np.float32)
+    out = np.zeros((N_DRUM_KIT, int(n_slots), 128), dtype=np.float32)
+    if arr.size == 0:
+        return out
+    if arr.ndim != 2 or arr.shape[1] != 3:
+        raise ValueError(f"drum kit notes must be (N,3), got {arr.shape}")
+    kits = arr[:, 0].astype(np.int32)
+    slots = arr[:, 1].astype(np.int32)
+    ok = (
+        (kits >= 0)
+        & (kits < N_DRUM_KIT)
+        & (slots >= 0)
+        & (slots < int(n_slots))
+    )
+    kits = kits[ok]
+    slots = slots[ok]
+    vels = arr[ok, 2]
+    out[kits, slots, 0] = vels
+    return out
+
+
+def drum_kit_to_tensor(arr: np.ndarray) -> np.ndarray:
+    """保存形を学習テンソル (24,T,128) float32 にする。密な旧ファイルも読む。"""
+    raw = np.asarray(arr)
+    if raw.ndim == 3 and int(raw.shape[0]) == N_DRUM_KIT:
+        return raw.astype(np.float32, copy=False)
+    if raw.ndim == 2 and int(raw.shape[1]) == 3:
+        return unpack_drum_kit24(raw)
+    raise ValueError(f"unexpected drum kit shape {raw.shape}")
+
+
 def kit24_to_drum_roll(
     kit: np.ndarray,
     *,
