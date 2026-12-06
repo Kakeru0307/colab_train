@@ -1,8 +1,10 @@
 """Drum イベント pairs Dataset。
 
-input : tonal11 + bpm1 + beat12 + density1 + fill1 = 26ch
+input : tonal11 + bpm1 + density1 + fill1 = 14ch
 genre  : 6-dim ベクトル（*_genre.npy）→ genre_proj で z に加算
 target : (3,T,P) onset/delta/vel
+
+旧 beat 12ch（time_feel）は読まない。
 """
 
 from __future__ import annotations
@@ -12,9 +14,6 @@ from pathlib import Path
 import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset
-
-from dataset_drum import make_beat_onehot_map
-from util.density_cond import make_bpm_cond_map
 
 GENRE_DIM = 6
 
@@ -39,17 +38,10 @@ class DrumEventPairDataset(Dataset):
         tonal = np.load(in_dir / f"{stem}_tonal.npy").astype(np.float32)
         h, w = int(tonal.shape[1]), int(tonal.shape[2])
 
-        # BPM
         bpm_path = in_dir / f"{stem}_cond.npy"
         bpm_unit = float(np.asarray(np.load(bpm_path)).reshape(-1)[0])
         bpm_map = np.full((1, h, w), np.float32(bpm_unit), dtype=np.float32)
 
-        # beat (time_feel)
-        beat_path = in_dir / f"{stem}_beat.npy"
-        beat_id = int(np.asarray(np.load(beat_path)).reshape(-1)[0])
-        beat_map = make_beat_onehot_map(beat_id, height=h, width=w)
-
-        # density
         density_path = in_dir / f"{stem}_density.npy"
         if density_path.is_file():
             density_val = float(np.asarray(np.load(density_path)).reshape(-1)[0])
@@ -57,7 +49,6 @@ class DrumEventPairDataset(Dataset):
             density_val = 0.5
         density_map = np.full((1, h, w), np.float32(density_val), dtype=np.float32)
 
-        # fill
         fill_path = in_dir / f"{stem}_fill.npy"
         if fill_path.is_file():
             fill_val = float(np.asarray(np.load(fill_path)).reshape(-1)[0])
@@ -65,10 +56,9 @@ class DrumEventPairDataset(Dataset):
             fill_val = 0.0
         fill_map = np.full((1, h, w), np.float32(fill_val), dtype=np.float32)
 
-        # input concat: 11+1+12+1+1 = 26ch
-        x = np.concatenate([tonal, bpm_map, beat_map, density_map, fill_map], axis=0)
+        # 11+1+1+1 = 14ch（beat 12ch なし）
+        x = np.concatenate([tonal, bpm_map, density_map, fill_map], axis=0)
 
-        # genre_vec (6-dim) — model の genre_proj に渡す
         genre_path = in_dir / f"{stem}_genre.npy"
         if genre_path.is_file():
             genre = np.asarray(np.load(genre_path), dtype=np.float32).reshape(-1)

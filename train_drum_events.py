@@ -1,4 +1,4 @@
-"""Drum スロット・イベント学習（in=24 → out=3 onset/delta/vel）。"""
+"""Drum スロット・イベント学習（in=14 tonal+bpm+density+fill → out=3 + genre_proj）。"""
 
 from __future__ import annotations
 
