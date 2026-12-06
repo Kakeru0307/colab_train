@@ -44,6 +44,7 @@ def _save(
     cvae: bool,
     epochs: int,
     latent_dim: int,
+    genre_dim: int = 6,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(
@@ -55,6 +56,7 @@ def _save(
             "role": "drum_event",
             "epochs": int(epochs),
             "latent_dim": latent_dim,
+            "genre_dim": int(genre_dim),
         },
         path,
     )
@@ -85,7 +87,8 @@ def train(
         batch_size=batch_size,
         shuffle=True,
     )
-    x0, y0 = next(iter(loader))
+    _batch0 = next(iter(loader))
+    x0, y0 = _batch0[0], _batch0[1]
     in_ch, out_ch = int(x0.shape[1]), int(y0.shape[1])
     print(
         f"device={device} in={in_ch} out={out_ch} "
@@ -146,6 +149,7 @@ def train(
             cvae=cvae,
             epochs=epoch,
             latent_dim=latent_dim,
+            genre_dim=6,
         )
         ep_path = checkpoint_dir / f"drum_event_cvae_ep{epoch:02d}.pt"
         shutil.copy2(last_path, ep_path)
