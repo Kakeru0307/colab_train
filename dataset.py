@@ -18,7 +18,7 @@ class PatchPairDataset(Dataset):
     同階層の ``*_cond.npy`` に正規化 BPM（スカラーまたは (1,H,W)）を置く。
     無い場合は中立 0.5（旧ペア互換・非推奨）。
     backing: ``*_groove.npy``（型 ID）→ one-hot 8ch。
-    lead: ``*_power.npy`` / ``*_section.npy``。
+    lead: ``*_power.npy`` / ``*_section.npy`` / 任意で ``*_genre.npy``（MUSIC_AXES ベクトル）。
 
     cache=False（デフォルト）。True のとき初回に全件を RAM 展開する。
     数万件規模では起動時の無言ロードが長く、Colab が Interrupt しやすいので既定 OFF。
@@ -33,6 +33,9 @@ class PatchPairDataset(Dataset):
         section_cond: bool = False,
         require_section_cond: bool = False,
         require_groove_cond: bool = False,
+        genre_cond: bool = False,
+        require_genre_cond: bool = False,
+        genre_dim: int = 6,
         cache: bool = False,
         load_velocity: bool = False,
     ):
@@ -42,6 +45,9 @@ class PatchPairDataset(Dataset):
         self.section_cond = bool(section_cond or require_section_cond)
         self.require_section_cond = require_section_cond
         self.require_groove_cond = require_groove_cond
+        self.genre_cond = bool(genre_cond or require_genre_cond)
+        self.require_genre_cond = require_genre_cond
+        self.genre_dim = int(genre_dim)
         self.load_velocity = bool(load_velocity)
         self.files = sorted(self.input_dir.rglob("*_tonal.npy"))
         if not self.files:
@@ -133,6 +139,34 @@ class PatchPairDataset(Dataset):
         sid = int(np.asarray(np.load(section_path)).reshape(-1)[0])
         return make_section_onehot_map(sid, height=height, width=width)
 
+    def _load_genre_vec(self, input_path: Path) -> np.ndarray | None:
+        if not self.genre_cond:
+            return None
+        genre_path = input_path.with_name(
+            input_path.name.replace("_tonal.npy", "_genre.npy")
+        )
+        if not genre_path.is_file():
+            if self.require_genre_cond:
+                raise FileNotFoundError(f"genre 条件がありません: {genre_path}")
+            return np.zeros((self.genre_dim,), dtype=np.float32)
+        arr = np.asarray(np.load(genre_path), dtype=np.float32).reshape(-1)
+        if arr.shape[0] == self.genre_dim:
+            return arr
+        # 旧 8軸 (… tempo_fast, energy, bgm, ballad) → 6軸へその場で吸収
+        if arr.shape[0] == 8 and self.genre_dim == 6:
+            # rock jazz electronic classical tempo_fast energy bgm ballad
+            out = np.zeros((6,), dtype=np.float32)
+            out[0] = arr[0]  # rock
+            out[1] = arr[1]  # jazz
+            out[2] = arr[2]  # electronic
+            out[3] = arr[3]  # classical
+            out[4] = max(float(arr[4]), float(arr[5]))  # tempo_fast|energy → energy
+            out[5] = max(float(arr[6]), float(arr[7]))  # bgm|ballad → ballad
+            return out
+        raise ValueError(
+            f"genre dim mismatch: {genre_path} {arr.shape} != ({self.genre_dim},)"
+        )
+
     def _load_groove_cond(
         self,
         input_path: Path,
@@ -216,21 +250,19 @@ class PatchPairDataset(Dataset):
                 channels.append(section)
         model_in = np.concatenate(channels, axis=0)
 
-        base = (
+        items: list = [
             torch.from_numpy(model_in),
             torch.from_numpy(target_arr.astype(np.float32)),
-        )
-        if not self.load_velocity:
-            return base
-        vel, mask = self._load_velocity(
-            target_path, target_arr.shape[1], target_arr.shape[2]
-        )
-        return (
-            base[0],
-            base[1],
-            torch.from_numpy(vel),
-            torch.from_numpy(mask),
-        )
+        ]
+        if self.load_velocity:
+            vel, mask = self._load_velocity(
+                target_path, target_arr.shape[1], target_arr.shape[2]
+            )
+            items.extend([torch.from_numpy(vel), torch.from_numpy(mask)])
+        genre = self._load_genre_vec(input_path)
+        if genre is not None:
+            items.append(torch.from_numpy(genre.astype(np.float32)))
+        return tuple(items)
 
     def __getitem__(self, idx: int) -> tuple:
         if self._cache is not None:

@@ -1,4 +1,8 @@
-"""Drum スロット・イベント学習（in=14 tonal+bpm+density+fill → out=3 + genre_proj）。"""
+"""Drum kit24 学習（in=18 tonal+bpm+time_feel4+density+fill → out=24 + genre_proj）。
+
+KL は anneal 維持（合意）。旧 event3 / in14 / in26(feel12) とは非互換。
+幅は z（CVAE）。
+"""
 
 from __future__ import annotations
 
@@ -11,28 +15,33 @@ import torch
 from torch import nn, optim
 
 from dataset_drum_event import get_drum_event_dataloader
-from makeData.event_schema import DRUM_DELTA_CH, DRUM_ONSET_CH, DRUM_VEL_CH
 from model import build_cvae, build_unet
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 
 
+def kl_divergence(mu: torch.Tensor, logvar: torch.Tensor) -> torch.Tensor:
+    per_sample = -0.5 * torch.sum(1 + logvar - mu.pow(2) - logvar.exp(), dim=1)
+    return per_sample.mean()
+
+
+def kl_weight(epoch: int, *, beta: float, anneal_epochs: int) -> float:
+    if anneal_epochs <= 0:
+        return float(beta)
+    return float(beta) * min(1.0, float(epoch) / float(anneal_epochs))
+
+
 def _loss(pred: torch.Tensor, target: torch.Tensor, *, pos_weight: float) -> torch.Tensor:
-    # pred/target: (B,3,T,P)
-    onset_t = target[:, DRUM_ONSET_CH : DRUM_ONSET_CH + 1]
-    onset_p = pred[:, DRUM_ONSET_CH : DRUM_ONSET_CH + 1]
+    # pred/target: (B,24,T,P) — target は vel[0,1]、onset は >0
+    onset_t = (target > 0).float()
     pw = torch.tensor([pos_weight], device=pred.device)
-    bce = nn.functional.binary_cross_entropy_with_logits(onset_p, onset_t, pos_weight=pw)
+    bce = nn.functional.binary_cross_entropy_with_logits(pred, onset_t, pos_weight=pw)
     mask = onset_t > 0.5
     if mask.any():
-        d = (torch.sigmoid(pred[:, DRUM_DELTA_CH : DRUM_DELTA_CH + 1]) - target[:, DRUM_DELTA_CH : DRUM_DELTA_CH + 1]).abs()
-        v = (torch.sigmoid(pred[:, DRUM_VEL_CH : DRUM_VEL_CH + 1]) - target[:, DRUM_VEL_CH : DRUM_VEL_CH + 1]).abs()
-        # broadcast mask to delta/vel channels
-        m = mask
-        l1 = (d[m].mean() + v[m].mean()) * 0.5
+        l1 = (torch.sigmoid(pred)[mask] - target[mask]).abs().mean()
     else:
         l1 = pred.new_zeros(())
-    return bce + l1
+    return bce + 0.5 * l1
 
 
 def _save(
@@ -53,10 +62,11 @@ def _save(
             "in_channels": in_ch,
             "out_channels": out_ch,
             "model_type": "cvae" if cvae else "unet",
-            "role": "drum_event",
+            "role": "drum_kit",
             "epochs": int(epochs),
             "latent_dim": latent_dim,
             "genre_dim": int(genre_dim),
+            "repr": "kit24",
         },
         path,
     )
@@ -73,6 +83,8 @@ def train(
     pos_weight: float = 20.0,
     cvae: bool = True,
     latent_dim: int = 16,
+    beta: float = 1.0,
+    kl_anneal_epochs: int = 10,
     resume: Path | None = None,
     mirror_ckpt_dir: Path | None = None,
 ) -> None:
@@ -93,13 +105,22 @@ def train(
     print(
         f"device={device} in={in_ch} out={out_ch} "
         f"batches={len(loader)} n={len(loader.dataset)} "
-        f"start_epoch={start_epoch} +{epochs}"
+        f"start_epoch={start_epoch} +{epochs} "
+        f"beta={beta} kl_anneal={kl_anneal_epochs}"
     )
+    if in_ch != 18 or out_ch != 24:
+        print(
+            f"警告: 期待 in=18 out=24 ですが in={in_ch} out={out_ch} "
+            "（kit24 + time_feel4 再生成を確認）"
+        )
 
     if cvae:
         model = build_cvae(
-            in_channels=in_ch, out_channels=out_ch, latent_dim=latent_dim,
-            use_film=True, genre_dim=6,
+            in_channels=in_ch,
+            out_channels=out_ch,
+            latent_dim=latent_dim,
+            use_film=True,
+            genre_dim=6,
         ).to(device)
     else:
         model = build_unet(in_channels=in_ch, out_channels=out_ch).to(device)
@@ -114,12 +135,13 @@ def train(
         )
 
     opt = optim.Adam(model.parameters(), lr=lr)
-    last_path = checkpoint_dir / "drum_event_cvae_last.pt"
+    last_path = checkpoint_dir / "drum_kit_cvae_last.pt"
 
     for i in range(1, epochs + 1):
         epoch = start_epoch + i
         model.train()
         total = 0.0
+        kw = kl_weight(epoch, beta=beta, anneal_epochs=kl_anneal_epochs)
         for batch in loader:
             x, y = batch[0].to(device), batch[1].to(device)
             genre = batch[2].to(device) if len(batch) > 2 else None
@@ -128,8 +150,9 @@ def train(
                 out = model(x, y, genre=genre)
                 if isinstance(out, tuple):
                     logits, mu, logvar = out[0], out[1], out[2]
-                    kl = -0.5 * torch.mean(1 + logvar - mu.pow(2) - logvar.exp())
-                    loss = _loss(logits, y, pos_weight=pos_weight) + 0.1 * kl
+                    loss = _loss(logits, y, pos_weight=pos_weight) + kw * kl_divergence(
+                        mu, logvar
+                    )
                 else:
                     loss = _loss(out, y, pos_weight=pos_weight)
             else:
@@ -139,7 +162,7 @@ def train(
             opt.step()
             total += float(loss.item())
         avg = total / max(1, len(loader))
-        print(f"epoch {epoch}/{start_epoch + epochs} loss={avg:.4f}")
+        print(f"epoch {epoch}/{start_epoch + epochs} loss={avg:.4f} kl_w={kw:.4f}")
 
         _save(
             last_path,
@@ -151,7 +174,7 @@ def train(
             latent_dim=latent_dim,
             genre_dim=6,
         )
-        ep_path = checkpoint_dir / f"drum_event_cvae_ep{epoch:02d}.pt"
+        ep_path = checkpoint_dir / f"drum_kit_cvae_ep{epoch:02d}.pt"
         shutil.copy2(last_path, ep_path)
         print(f"saved {ep_path}")
 
@@ -162,37 +185,30 @@ def train(
             prog = {
                 "completed_epochs": int(epoch),
                 "loss": float(avg),
-                "role": "drum_event",
+                "kl_weight": float(kw),
+                "role": "drum_kit",
             }
             (mirror_ckpt_dir / "progress.json").write_text(
                 json.dumps(prog, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
-            print(f"mirrored → {mirror_ckpt_dir} (epoch={epoch})")
-
-    print(f"saved {last_path}")
 
 
 def main() -> None:
     p = argparse.ArgumentParser()
-    p.add_argument(
-        "--pairs-dir",
-        type=Path,
-        default=Path(r"c:\Users\kake0\github\研究\data_local\pairs\drum_event_gmd"),
-    )
-    p.add_argument(
-        "--checkpoint-dir",
-        type=Path,
-        default=Path(r"c:\Users\kake0\github\研究\data_local\checkpoints\drum_event"),
-    )
+    p.add_argument("--pairs-dir", type=Path, required=True)
+    p.add_argument("--checkpoint-dir", type=Path, required=True)
     p.add_argument("--epochs", type=int, default=20)
     p.add_argument("--start-epoch", type=int, default=0)
     p.add_argument("--batch-size", type=int, default=4)
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--pos-weight", type=float, default=20.0)
-    p.add_argument("--no-cvae", action="store_true")
+    p.add_argument("--latent-dim", type=int, default=16)
+    p.add_argument("--beta", type=float, default=1.0)
+    p.add_argument("--kl-anneal-epochs", type=int, default=10)
     p.add_argument("--resume", type=Path, default=None)
     p.add_argument("--mirror-ckpt-dir", type=Path, default=None)
+    p.add_argument("--no-cvae", action="store_true")
     args = p.parse_args()
     train(
         args.pairs_dir,
@@ -203,6 +219,9 @@ def main() -> None:
         lr=args.lr,
         pos_weight=args.pos_weight,
         cvae=not args.no_cvae,
+        latent_dim=args.latent_dim,
+        beta=args.beta,
+        kl_anneal_epochs=args.kl_anneal_epochs,
         resume=args.resume,
         mirror_ckpt_dir=args.mirror_ckpt_dir,
     )

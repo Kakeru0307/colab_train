@@ -21,13 +21,16 @@ from makeData.event_schema import (
     DRUM_DELTA_CH,
     DRUM_EVENT_CHANNELS,
     DRUM_FIXED_DURATION_TICKS,
+    DRUM_KIT_24_PITCHES,
     DRUM_K_PITCHES,
     DRUM_ONSET_CH,
     DRUM_VEL_CH,
+    N_DRUM_KIT,
     PATCH_SLOTS,
     SLOTS_PER_BAR,
     clamp_delta_t,
     delta_t_to_unit,
+    map_gm_to_kit24,
     map_roland_to_k,
     unit_to_delta_t,
 )
@@ -101,7 +104,7 @@ def encode_drum_hits(
     start_slot: int = 0,
     n_slots: int = PATCH_SLOTS,
 ) -> np.ndarray:
-    """→ (3, T, 128) float32。"""
+    """→ (3, T, 128) float32。旧 event 表現（互換用）。"""
     out = np.zeros((DRUM_EVENT_CHANNELS, n_slots, 128), dtype=np.float32)
     for h in hits:
         s = int(h.slot) - int(start_slot)
@@ -115,6 +118,68 @@ def encode_drum_hits(
         out[DRUM_DELTA_CH, s, pitch] = delta_t_to_unit(h.delta_t)
         out[DRUM_VEL_CH, s, pitch] = float(h.velocity)
     return out
+
+
+def encode_drum_kit24(
+    midi: pm.PrettyMIDI,
+    *,
+    bpm: float,
+    start_slot: int = 0,
+    n_slots: int = PATCH_SLOTS,
+) -> tuple[np.ndarray, int]:
+    """→ ((24,T,128) float32 vel/onset, n_hits)。合意の kit 24ch 表現。"""
+    sps = _seconds_per_slot(bpm)
+    t0 = float(start_slot) * sps
+    t1 = float(start_slot + n_slots) * sps
+    out = np.zeros((N_DRUM_KIT, n_slots, 128), dtype=np.float32)
+    n_hits = 0
+    drum_insts = [inst for inst in midi.instruments if inst.is_drum and inst.notes]
+    if not drum_insts:
+        # GMD 一部は is_drum 未設定 → 全ノートを GM kit マップで拾う
+        drum_insts = [inst for inst in midi.instruments if inst.notes]
+    for inst in drum_insts:
+        for n in inst.notes:
+            if n.start < t0 or n.start >= t1:
+                continue
+            kit = map_gm_to_kit24(int(n.pitch))
+            if kit is None:
+                continue
+            rel = (float(n.start) - t0) / sps
+            s = int(np.floor(rel))
+            if s < 0 or s >= n_slots:
+                continue
+            vel = float(np.clip(n.velocity / 127.0, 0.0, 1.0))
+            # 幅方向は 0 列に集約（U-Net 空間サイズは 128 維持）
+            if out[kit, s, 0] >= vel:
+                continue
+            out[kit, s, 0] = vel
+            n_hits += 1
+    return out, n_hits
+
+
+def kit24_to_drum_roll(
+    kit: np.ndarray,
+    *,
+    onset_th: float = 0.35,
+) -> tuple[np.ndarray, np.ndarray]:
+    """(24,T,W) → (T,128) drum grid + velocity。1 ドラムロール用。"""
+    arr = np.asarray(kit, dtype=np.float32)
+    if arr.ndim == 2:
+        arr = arr[:, :, np.newaxis]
+    n_ch, t_len, _ = arr.shape
+    drum = np.zeros((t_len, 128), dtype=np.int32)
+    vel = np.zeros((t_len, 128), dtype=np.float32)
+    for ch in range(min(n_ch, N_DRUM_KIT)):
+        pitch = int(DRUM_KIT_24_PITCHES[ch])
+        # チャンネル内の max（幅方向）
+        score = arr[ch].max(axis=-1)
+        for s in range(t_len):
+            v = float(score[s])
+            if v < float(onset_th):
+                continue
+            drum[s, pitch] = 1
+            vel[s, pitch] = v
+    return drum, vel
 
 
 def _local_max_mask(score: np.ndarray) -> np.ndarray:

@@ -106,16 +106,25 @@ def _render_drum_patch(drum_notes: np.ndarray, bar_index: int) -> np.ndarray:
 
 
 def midi_to_patches(midi_path: str | Path) -> list[MidiPatch]:
+    """MIDI → 8小節パッチ（非重複・stride=PATCH_BARS）。
+
+    旧実装は hop=1 のスライド窓＋ ``(end//16)+1`` で、
+    8小節でも patches:2、長尺では重ね書きでリード複音化するバグがあった。
+    """
     music = muspy.read_midi(midi_path).adjust_resolution(4)
     tonal_notes = _collect_tonal_notes(music)
     drum_notes = _collect_drum_notes(music)
 
-    end_time = music.get_end_time()
-    bar_num = (end_time // TICKS_PER_BAR) + 1
-    num_patches = max(0, bar_num - PATCH_BARS + 1)
+    end_time = int(music.get_end_time())
+    if end_time <= 0:
+        return []
+    # 切り上げ小節数（終端ぴったり 128tick=8小節 → 8。旧 +1 は過剰）
+    bar_num = (end_time + TICKS_PER_BAR - 1) // TICKS_PER_BAR
+    num_patches = (bar_num + PATCH_BARS - 1) // PATCH_BARS
 
     patches: list[MidiPatch] = []
-    for bar_index in range(num_patches):
+    for i in range(num_patches):
+        bar_index = i * PATCH_BARS
         tonal = _render_tonal_patch(tonal_notes, bar_index)
         drum = _render_drum_patch(drum_notes, bar_index)
         patches.append(MidiPatch(tonal=tonal, drum=drum, bar_index=bar_index))

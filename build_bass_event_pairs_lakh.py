@@ -1,6 +1,6 @@
 """Lakh midicaps-dedup pool → Bass イベント pairs → zip。
 
-1) pool parquet から 33/34 候補を列投影＋MIDI抽出
+1) pool parquet から prog 33–37 候補を列投影＋MIDI抽出
 2) 品質ゲート
 3) 8小節パッチの (4,T,P) target + ルート骨格 input
 4) zip 化（Colab 渡し用）

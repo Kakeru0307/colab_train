@@ -1,10 +1,9 @@
-"""Drum イベント pairs Dataset。
+"""Drum kit24 pairs Dataset。
 
-input : tonal11 + bpm1 + density1 + fill1 = 14ch
-genre  : 6-dim ベクトル（*_genre.npy）→ genre_proj で z に加算
-target : (3,T,P) onset/delta/vel
-
-旧 beat 12ch（time_feel）は読まない。
+input : tonal11 + bpm1 + time_feel4 + density1 + fill1 = 18ch
+genre  : 6-dim（*_genre.npy）→ genre_proj
+target : (24,T,P) kit
+幅は z（CVAE）。BEAT_TYPES 12 は使わない。
 """
 
 from __future__ import annotations
@@ -15,6 +14,8 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset
 
+from util.time_feel_from_midi import TIME_FEEL_DIM, make_time_feel_onehot_map
+
 GENRE_DIM = 6
 
 
@@ -22,9 +23,13 @@ class DrumEventPairDataset(Dataset):
     def __init__(self, input_dir: str | Path, target_dir: str | Path):
         self.input_dir = Path(input_dir)
         self.target_dir = Path(target_dir)
-        self.files: list[Path] = sorted(self.target_dir.rglob("*_drum_event.npy"))
+        self.files: list[Path] = sorted(self.target_dir.rglob("*_drum_kit.npy"))
         if not self.files:
-            raise FileNotFoundError(f"no *_drum_event.npy under {self.target_dir}")
+            # 旧 event 名は拒否（合意 kit24 と非互換）
+            raise FileNotFoundError(
+                f"no *_drum_kit.npy under {self.target_dir} "
+                "(旧 *_drum_event.npy は使わない。pairs を kit24 で再生成)"
+            )
 
     def __len__(self) -> int:
         return len(self.files)
@@ -32,7 +37,7 @@ class DrumEventPairDataset(Dataset):
     def __getitem__(self, idx: int) -> tuple:
         tg_path = self.files[idx]
         rel = tg_path.relative_to(self.target_dir)
-        stem = tg_path.name.replace("_drum_event.npy", "")
+        stem = tg_path.name.replace("_drum_kit.npy", "")
         in_dir = self.input_dir / rel.parent
 
         tonal = np.load(in_dir / f"{stem}_tonal.npy").astype(np.float32)
@@ -42,30 +47,58 @@ class DrumEventPairDataset(Dataset):
         bpm_unit = float(np.asarray(np.load(bpm_path)).reshape(-1)[0])
         bpm_map = np.full((1, h, w), np.float32(bpm_unit), dtype=np.float32)
 
-        density_path = in_dir / f"{stem}_density.npy"
-        if density_path.is_file():
-            density_val = float(np.asarray(np.load(density_path)).reshape(-1)[0])
+        feel_map_path = in_dir / f"{stem}_time_feel_map.npy"
+        feel_path = in_dir / f"{stem}_time_feel.npy"
+        # 旧 *_beat_map.npy（12ch）は拒否（time_feel4 再生成が必要）
+        beat_map_path = in_dir / f"{stem}_beat_map.npy
+        beat_path = in_dir / f"{stem}_beat.npy"
+        if feel_map_path.is_file():
+            feel_map = np.load(feel_map_path).astype(np.float32)
+            if feel_map.shape[0] != TIME_FEEL_DIM:
+                raise ValueError(
+                    f"time_feel_map expects {TIME_FEEL_DIM}ch, got {feel_map.shape[0]} "
+                    f"at {feel_map_path}（pairs を time_feel4 で再生成）"
+                )
+        elif feel_path.is_file():
+            feel_id = int(np.asarray(np.load(feel_path)).reshape(-1)[0])
+            feel_map = make_time_feel_onehot_map(feel_id, height=h, width=w)
+        elif beat_map_path.is_file() or beat_path.is_file():
+            raise ValueError(
+                f"旧 beat_*（12箱）を検出: {in_dir / stem}_beat* "
+                "→ time_feel4 で pairs 再生成が必要"
+            )
         else:
-            density_val = 0.5
+            feel_map = make_time_feel_onehot_map(0, height=h, width=w)
+
+        density_path = in_dir / f"{stem}_density.npy"
+        density_val = (
+            float(np.asarray(np.load(density_path)).reshape(-1)[0])
+            if density_path.is_file()
+            else 0.5
+        )
         density_map = np.full((1, h, w), np.float32(density_val), dtype=np.float32)
 
         fill_path = in_dir / f"{stem}_fill.npy"
-        if fill_path.is_file():
-            fill_val = float(np.asarray(np.load(fill_path)).reshape(-1)[0])
-        else:
-            fill_val = 0.0
+        fill_val = (
+            float(np.asarray(np.load(fill_path)).reshape(-1)[0])
+            if fill_path.is_file()
+            else 0.0
+        )
         fill_map = np.full((1, h, w), np.float32(fill_val), dtype=np.float32)
 
-        # 11+1+1+1 = 14ch（beat 12ch なし）
-        x = np.concatenate([tonal, bpm_map, density_map, fill_map], axis=0)
+        # 11+1+4+1+1 = 18
+        x = np.concatenate([tonal, bpm_map, feel_map, density_map, fill_map], axis=0)
 
         genre_path = in_dir / f"{stem}_genre.npy"
         if genre_path.is_file():
             genre = np.asarray(np.load(genre_path), dtype=np.float32).reshape(-1)
+            if genre.shape[0] != GENRE_DIM:
+                genre = np.zeros(GENRE_DIM, dtype=np.float32)
         else:
             genre = np.zeros(GENRE_DIM, dtype=np.float32)
 
         y = np.load(tg_path).astype(np.float32)
+        # soft vel → 学習は onset 二値 + 値をターゲットに（BCE は >0）
         return (
             torch.from_numpy(x),
             torch.from_numpy(y),

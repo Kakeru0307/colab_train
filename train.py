@@ -225,6 +225,9 @@ def train(
     section_cond: bool = False,
     require_section_cond: bool = False,
     require_groove_cond: bool = False,
+    genre_cond: bool = False,
+    require_genre_cond: bool = False,
+    genre_dim: int = 6,
     mask_ratio: float = 0.0,
     use_film: bool = False,
     aux_loss_weight: float = 0.0,
@@ -233,6 +236,7 @@ def train(
     onset_head_loss_weight: float = 0.0,
     dur_head_loss_weight: float = 0.0,
     freeze_backbone: bool = False,
+    train_genre_proj_only: bool = False,
     use_amp: bool = False,
     cache_dataset: bool = False,
 ) -> None:
@@ -263,6 +267,9 @@ def train(
             section_cond=section_cond,
             require_section_cond=require_section_cond,
             require_groove_cond=require_groove_cond,
+            genre_cond=genre_cond,
+            require_genre_cond=require_genre_cond,
+            genre_dim=genre_dim,
             cache=cache_dataset,
             load_velocity=vel_loss_weight > 0,
         )
@@ -271,6 +278,10 @@ def train(
     sample_input = sample[0]
     input_channels = int(sample_input.shape[0])
     print(f"入力チャンネル数: {input_channels}")
+    use_genre = bool(genre_cond or require_genre_cond) and use_film and cvae
+    gdim = int(genre_dim) if use_genre else 0
+    if use_genre:
+        print(f"genre_proj: dim={gdim}")
 
     import sys as _sys
 
@@ -285,6 +296,7 @@ def train(
             latent_dim=latent_dim,
             encoder_weights=encoder_weights,
             use_film=use_film,
+            genre_dim=gdim,
         ).to(device)
         print(f"モデル: {'FiLMCVAEUNet' if use_film else 'CVAEUNet'}")
     else:
@@ -321,9 +333,21 @@ def train(
         print(f"通算 epoch 開始位置を上書き: start_epoch={completed_epochs}")
 
     train_params = list(model.parameters())
-    if freeze_backbone:
+    if train_genre_proj_only:
+        # 既存 lead は凍結。genre_proj だけ学習（仕様どおり）
+        if not getattr(model, "genre_proj", None):
+            raise RuntimeError("train_genre_proj_only だが genre_proj がありません（--genre-cond 必須）")
+        for name, param in model.named_parameters():
+            param.requires_grad = name.startswith("genre_proj")
+        train_params = [p for p in model.parameters() if p.requires_grad]
+        n_train = sum(p.numel() for p in train_params)
+        n_all = sum(p.numel() for p in model.parameters())
+        print(f"train_genre_proj_only: 学習パラメータ {n_train}/{n_all}")
+        if not train_params:
+            raise RuntimeError("genre_proj が学習不可です")
+    elif freeze_backbone:
         # 既存 Stage2 本体は凍結。新規 head だけ短時間で足す。
-        head_names = ("onset_head", "dur_head", "vel_head")
+        head_names = ("onset_head", "dur_head", "vel_head", "genre_proj")
         for name, param in model.named_parameters():
             param.requires_grad = any(name.startswith(h) for h in head_names)
         train_params = [p for p in model.parameters() if p.requires_grad]
@@ -370,22 +394,33 @@ def train(
         n_batches = len(dataloader)
         log_every = max(1, min(500, n_batches // 10))
         for step, batch in enumerate(dataloader, start=1):
-            if len(batch) == 4:
+            vel_tgt = vel_mask = genre = None
+            if len(batch) == 5:
+                inputs, targets, vel_tgt, vel_mask, genre = batch
+            elif len(batch) == 4:
                 inputs, targets, vel_tgt, vel_mask = batch
+            elif len(batch) == 3:
+                inputs, targets, genre = batch
             else:
                 inputs, targets = batch
-                vel_tgt = vel_mask = None
             inputs = inputs.to(device)
             targets = targets.to(device)
             if vel_tgt is not None:
                 vel_tgt = vel_tgt.to(device)
                 vel_mask = vel_mask.to(device)
+            if genre is not None:
+                genre = genre.to(device)
 
             optimizer.zero_grad(set_to_none=True)
             with autocast(enabled=use_amp):
                 if cvae:
                     x_dec = apply_time_mask(inputs, mask_ratio) if mask_ratio > 0 else None
-                    outputs, mu, logvar = model(inputs, targets, x_dec=x_dec)
+                    if use_genre:
+                        outputs, mu, logvar = model(
+                            inputs, targets, x_dec=x_dec, genre=genre
+                        )
+                    else:
+                        outputs, mu, logvar = model(inputs, targets, x_dec=x_dec)
                     recon = weighted_mse_loss(
                         outputs, targets,
                         pos_weight=pos_weight,
@@ -515,6 +550,8 @@ def train(
         }
         if cvae:
             payload["latent_dim"] = latent_dim
+        if use_genre:
+            payload["genre_dim"] = gdim
         torch.save(payload, ckpt_path)
         print(f"チェックポイント保存: {ckpt_path} (epochs={total_epoch})", flush=True)
         if mirror_ckpt_dir is not None:
@@ -629,6 +666,22 @@ def main() -> None:
         help="backing 用: *_groove.npy 必須（7stroke+arp one-hot → in=20）",
     )
     parser.add_argument(
+        "--genre-cond",
+        action="store_true",
+        help="lead: *_genre.npy（MUSIC_AXES）を genre_proj に渡す",
+    )
+    parser.add_argument(
+        "--require-genre-cond",
+        action="store_true",
+        help="全 input に *_genre.npy を必須化",
+    )
+    parser.add_argument(
+        "--genre-dim",
+        type=int,
+        default=6,
+        help="genre_vec 次元（MUSIC_AXES=6）",
+    )
+    parser.add_argument(
         "--cvae",
         action="store_true",
         help="確率的生成（条件付きVAE）で学習する。同じ入力から多様な出力を得る",
@@ -707,7 +760,12 @@ def main() -> None:
     parser.add_argument(
         "--freeze-backbone",
         action="store_true",
-        help="本体凍結。onset/dur/vel head だけ学習（短時間追加用）",
+        help="本体凍結。onset/dur/vel/genre_proj だけ学習（短時間追加用）",
+    )
+    parser.add_argument(
+        "--train-genre-proj-only",
+        action="store_true",
+        help="既存 ckpt を凍結し genre_proj だけ学習（lead ジャンル条件付け用）",
     )
     parser.add_argument(
         "--amp",
@@ -756,6 +814,9 @@ def main() -> None:
         section_cond=args.section_cond,
         require_section_cond=args.require_section_cond,
         require_groove_cond=args.require_groove_cond,
+        genre_cond=bool(args.genre_cond or args.require_genre_cond),
+        require_genre_cond=args.require_genre_cond,
+        genre_dim=args.genre_dim,
         mask_ratio=args.mask_ratio,
         use_film=args.use_film,
         aux_loss_weight=args.aux_loss_weight,
@@ -764,6 +825,7 @@ def main() -> None:
         onset_head_loss_weight=args.onset_head_loss_weight,
         dur_head_loss_weight=args.dur_head_loss_weight,
         freeze_backbone=bool(args.freeze_backbone),
+        train_genre_proj_only=bool(args.train_genre_proj_only),
         use_amp=args.amp,
         cache_dataset=bool(args.cache_dataset) and not bool(args.no_cache),
     )

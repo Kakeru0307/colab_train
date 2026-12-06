@@ -75,12 +75,58 @@ DRUM_FIXED_DURATION_TICKS: Final[dict[int, int]] = {
     8: 4,  # ride
 }
 
-# U-Net ターゲット: (3, T, P)
+# U-Net ターゲット（旧 event）: (3, T, P)
 # ch0=onset(0/1), ch1=(Δt+0.5), ch2=vel/127 — 非ゼロは DRUM_K_PITCHES 列のみ
 DRUM_EVENT_CHANNELS: Final[int] = 3
 DRUM_ONSET_CH: Final[int] = 0
 DRUM_DELTA_CH: Final[int] = 1
 DRUM_VEL_CH: Final[int] = 2
+
+# --- Drum kit 24ch（合意の表現。旧 1ch / event3 と非互換）---
+# GM パーカッションから代表 24 音。学習 target=(24,T,128)、推論で 1 ドラムロールに畳む。
+DRUM_KIT_24_PITCHES: Final[tuple[int, ...]] = (
+    35,  # acoustic bass drum
+    36,  # bass drum 1 (kick)
+    37,  # side stick
+    38,  # acoustic snare
+    39,  # hand clap
+    40,  # electric snare
+    41,  # low floor tom
+    42,  # closed HH
+    43,  # high floor tom
+    44,  # pedal HH
+    45,  # low tom
+    46,  # open HH
+    47,  # low-mid tom
+    48,  # hi-mid tom
+    49,  # crash 1
+    50,  # high tom
+    51,  # ride 1
+    52,  # chinese cymbal
+    53,  # ride bell
+    54,  # tambourine
+    55,  # splash
+    56,  # cowbell
+    57,  # crash 2
+    59,  # ride 2
+)
+N_DRUM_KIT: Final[int] = len(DRUM_KIT_24_PITCHES)  # 24
+assert N_DRUM_KIT == 24
+_DRUM_KIT24_INDEX: Final[dict[int, int]] = {
+    int(p): i for i, p in enumerate(DRUM_KIT_24_PITCHES)
+}
+
+
+def map_gm_to_kit24(pitch: int) -> int | None:
+    """GM drum pitch → kit24 index。未収録は Magenta9 経由で近似。"""
+    p = int(pitch)
+    if p in _DRUM_KIT24_INDEX:
+        return int(_DRUM_KIT24_INDEX[p])
+    k = ROLAND_PITCH_TO_K.get(p)
+    if k is None:
+        return None
+    approx = int(DRUM_K_PITCHES[int(k)])
+    return _DRUM_KIT24_INDEX.get(approx)
 
 # --- Bass ---
 BASS_PITCH_MIN: Final[int] = 28
