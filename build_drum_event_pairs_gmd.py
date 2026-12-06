@@ -150,8 +150,8 @@ def build_pairs(
 
             # density: このパッチ内の onset 密度（hits / PATCH_SLOTS → 0-1）
             density = np.float32(min(1.0, len(hits) / max(1, PATCH_SLOTS)))
-            # fill: GMD に自動検出が難しいためプレースホルダー 0
-            fill = np.float32(0.0)
+            # fill: GMD info.csv の beat_type="fill" をそのまま使う
+            fill = np.float32(1.0 if row.get("beat_type", "beat") == "fill" else 0.0)
 
             in_dir = input_root / song_id
             tg_dir = target_root / song_id
