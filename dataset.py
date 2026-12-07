@@ -52,6 +52,23 @@ class PatchPairDataset(Dataset):
         self.files = sorted(self.input_dir.rglob("*_tonal.npy"))
         if not self.files:
             raise FileNotFoundError(f"パッチが見つかりません: {self.input_dir}")
+        if self.require_genre_cond:
+            before = len(self.files)
+            kept: list[Path] = []
+            for f in self.files:
+                g = f.with_name(f.name.replace("_tonal.npy", "_genre.npy"))
+                if g.is_file():
+                    kept.append(f)
+            self.files = kept
+            print(
+                f"[dataset] require_genre_cond: {len(self.files)}/{before} "
+                f"(genre.npy ありのみ)",
+                flush=True,
+            )
+            if not self.files:
+                raise FileNotFoundError(
+                    f"genre.npy 付きパッチがありません: {self.input_dir}"
+                )
 
         self._cache: list[tuple] | None = None
         if cache:

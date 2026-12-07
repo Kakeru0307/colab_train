@@ -239,6 +239,7 @@ def train(
     train_genre_proj_only: bool = False,
     use_amp: bool = False,
     cache_dataset: bool = False,
+    num_workers: int | None = None,
 ) -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     # FiLM/AdaIN + AMP(fp16) は重みが NaN 化しやすい。既定は OFF。
@@ -285,7 +286,15 @@ def train(
 
     import sys as _sys
 
-    nw = 0 if _sys.platform == "win32" else 2
+    # Windows でも workers>0 は可（spawn）。未指定時は win=2 / 他=2。
+    if num_workers is None:
+        nw = 2
+    else:
+        nw = max(0, int(num_workers))
+    if _sys.platform == "win32" and nw > 0:
+        print(f"DataLoader num_workers={nw} (Windows spawn)", flush=True)
+    else:
+        print(f"DataLoader num_workers={nw}", flush=True)
     dataloader = get_dataloader(
         dataset, batch_size=batch_size, shuffle=True, num_workers=nw
     )
@@ -599,6 +608,12 @@ def main() -> None:
     )
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--batch-size", type=int, default=2)
+    parser.add_argument(
+        "--num-workers",
+        type=int,
+        default=None,
+        help="DataLoader workers。未指定時 2。Windows でも可。0 で単糸",
+    )
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument(
         "--overfit-single",
@@ -828,6 +843,7 @@ def main() -> None:
         train_genre_proj_only=bool(args.train_genre_proj_only),
         use_amp=args.amp,
         cache_dataset=bool(args.cache_dataset) and not bool(args.no_cache),
+        num_workers=args.num_workers,
     )
 
 

@@ -118,6 +118,16 @@ def get_drum_event_dataloader(
     *,
     batch_size: int = 4,
     shuffle: bool = True,
+    num_workers: int = 4,
 ) -> DataLoader:
     ds = DrumEventPairDataset(input_dir, target_dir)
-    return DataLoader(ds, batch_size=batch_size, shuffle=shuffle, num_workers=0)
+    nw = max(0, int(num_workers))
+    pin = torch.cuda.is_available()
+    return DataLoader(
+        ds,
+        batch_size=batch_size,
+        shuffle=shuffle,
+        num_workers=nw,
+        pin_memory=pin,
+        persistent_workers=(nw > 0),
+    )

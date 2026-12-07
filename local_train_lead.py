@@ -5,9 +5,13 @@
   - kenkyuu/venv の CUDA torch
   - pairs は data_local/pairs/lead（または --pairs-dir）
 
-例:
-  ..\\kenkyuu\\venv\\Scripts\\python.exe local_train_lead.py --overfit-single
-  ..\\kenkyuu\\venv\\Scripts\\python.exe local_train_lead.py --epochs 20 --batch-size 1
+例（全体再学習・途中を Drive 用ミラーへ）:
+  ..\\kenkyuu\\venv\\Scripts\\python.exe -u local_train_lead.py `
+    --epochs 10 --batch-size 4 `
+    --resume ..\\data_local\\checkpoints\\lead_keep_chorder\\lead_keep_chorder_cvae_last.pt `
+    --mirror-ckpt-dir ..\\data_local\\drive_upload\\lead_keep_chorder
+
+Colab 再開時は Drive の progress.json / last.pt を --resume / --start-epoch に使う。
 """
 
 from __future__ import annotations
@@ -20,7 +24,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 REPO = ROOT.parent
 DEFAULT_PAIRS = REPO / "data_local" / "pairs" / "lead"
-DEFAULT_CKPT = REPO / "data_local" / "checkpoints" / "lead_dur_vel"
+DEFAULT_CKPT = REPO / "data_local" / "checkpoints" / "lead_keep_chorder"
+DEFAULT_MIRROR = REPO / "data_local" / "drive_upload" / "lead_keep_chorder"
+DEFAULT_RESUME = DEFAULT_CKPT / "lead_keep_chorder_cvae_last.pt"
 
 
 def _check_torch() -> None:
@@ -31,70 +37,80 @@ def _check_torch() -> None:
     if torch.cuda.is_available():
         name = torch.cuda.get_device_name(0)
         mem = torch.cuda.get_device_properties(0).total_memory / (1024**3)
-        print(f"CUDA OK: {name}  VRAM≈{mem:.1f} GiB")
+        print(f"CUDA OK: {name}  VRAM≈{mem:.1f} GiB", flush=True)
     else:
-        print("警告: CUDA なし → CPU 学習になります", file=sys.stderr)
+        print("警告: CUDA なし → CPU 学習になります", file=sys.stderr, flush=True)
 
 
 def main() -> None:
     p = argparse.ArgumentParser(description="Local lead CVAE training")
     p.add_argument("--pairs-dir", type=Path, default=DEFAULT_PAIRS)
     p.add_argument("--checkpoint-dir", type=Path, default=DEFAULT_CKPT)
-    p.add_argument("--epochs", type=int, default=20)
+    p.add_argument(
+        "--mirror-ckpt-dir",
+        type=Path,
+        default=DEFAULT_MIRROR,
+        help="各 epoch 末にコピー（Drive アップロード用）。空文字で無効",
+    )
+    p.add_argument("--epochs", type=int, default=10, help="追加で回す epoch 数")
     p.add_argument(
         "--batch-size",
         type=int,
         default=4,
-        help="5050 8GB なら 4 前後が現実的（1 だと 6万件で極端に遅い）",
+        help="5050 8GB なら 4 前後が現実的",
+    )
+    p.add_argument(
+        "--num-workers",
+        type=int,
+        default=4,
+        help="DataLoader 先読みプロセス数（Windows 可。不安定なら 0）",
     )
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--interval-loss-weight", type=float, default=0.05)
-    p.add_argument(
-        "--vel-loss-weight",
-        type=float,
-        default=0.0,
-        help="Stage1=0 / Stage2>0（GS・EGDB の *_vel.npy のみ）",
-    )
-    p.add_argument(
-        "--onset-head-loss-weight",
-        type=float,
-        default=1.0,
-        help="発音ヘッド（しきい値切り廃止用）",
-    )
-    p.add_argument(
-        "--dur-head-loss-weight",
-        type=float,
-        default=0.5,
-        help="長さヘッド",
-    )
-    p.add_argument(
-        "--freeze-backbone",
-        action="store_true",
-        help="Stage2 本体凍結。新 head だけ学習",
-    )
+    p.add_argument("--vel-loss-weight", type=float, default=0.0)
+    p.add_argument("--onset-head-loss-weight", type=float, default=1.0)
+    p.add_argument("--dur-head-loss-weight", type=float, default=0.5)
+    p.add_argument("--freeze-backbone", action="store_true")
     p.add_argument(
         "--train-genre-proj-only",
         action="store_true",
-        help="既存 ckpt 凍結 + genre_proj のみ学習（仕様のリード genre 付け）",
+        help="既存 ckpt 凍結 + genre_proj のみ（全体再学習時は付けない）",
     )
     p.add_argument("--overfit-single", action="store_true")
-    p.add_argument("--resume", type=Path, default=None)
-    p.add_argument("--require-power-cond", action="store_true")
     p.add_argument(
-        "--no-genre-cond",
-        action="store_true",
-        help="genre_proj を切る（既定は ON）",
+        "--resume",
+        type=Path,
+        default=DEFAULT_RESUME if DEFAULT_RESUME.is_file() else None,
     )
+    p.add_argument(
+        "--start-epoch",
+        type=int,
+        default=None,
+        help="通算 epoch 上書き。省略時は resume ckpt の epochs を使う",
+    )
+    p.add_argument("--require-power-cond", action="store_true")
+    p.add_argument("--no-genre-cond", action="store_true")
     p.add_argument("--require-genre-cond", action="store_true")
     p.add_argument("--genre-dim", type=int, default=6)
+    p.add_argument(
+        "--no-mirror",
+        action="store_true",
+        help="Drive 用ミラーを書かない",
+    )
     args = p.parse_args()
 
     _check_torch()
     if not args.pairs_dir.is_dir():
         raise SystemExit(f"pairs がありません: {args.pairs_dir}")
 
+    args.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    mirror = None if args.no_mirror else args.mirror_ckpt_dir
+    if mirror is not None:
+        mirror.mkdir(parents=True, exist_ok=True)
+
     cmd = [
         sys.executable,
+        "-u",
         str(ROOT / "train.py"),
         "--pairs-dir",
         str(args.pairs_dir),
@@ -104,6 +120,8 @@ def main() -> None:
         str(args.epochs),
         "--batch-size",
         str(args.batch_size),
+        "--num-workers",
+        str(args.num_workers),
         "--lr",
         str(args.lr),
         "--cvae",
@@ -127,6 +145,10 @@ def main() -> None:
         cmd.append("--overfit-single")
     if args.resume is not None:
         cmd.extend(["--resume", str(args.resume)])
+    if args.start_epoch is not None:
+        cmd.extend(["--start-epoch", str(args.start_epoch)])
+    if mirror is not None:
+        cmd.extend(["--mirror-ckpt-dir", str(mirror)])
     if args.require_power_cond:
         cmd.append("--require-power-cond")
     if not args.no_genre_cond:
@@ -134,9 +156,8 @@ def main() -> None:
         cmd.extend(["--genre-dim", str(args.genre_dim)])
     if args.require_genre_cond:
         cmd.append("--require-genre-cond")
-    # genre_proj だけのときは head 損失を切る（本体は凍結なので不要）
     if args.train_genre_proj_only:
-        # 上で入れた head 損失を 0 に差し替え
+
         def _set_flag(flag: str, val: str) -> None:
             if flag in cmd:
                 i = cmd.index(flag)
@@ -147,8 +168,8 @@ def main() -> None:
         _set_flag("--interval-loss-weight", "0.0")
         _set_flag("--aux-loss-weight", "0.0")
 
-    print("cmd:", " ".join(cmd))
-    raise SystemExit(subprocess.call(cmd, cwd=str(ROOT)))
+    print("+", " ".join(cmd), flush=True)
+    raise SystemExit(subprocess.call(cmd))
 
 
 if __name__ == "__main__":

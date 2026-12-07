@@ -88,6 +88,7 @@ def train(
     kl_anneal_epochs: int = 10,
     resume: Path | None = None,
     mirror_ckpt_dir: Path | None = None,
+    num_workers: int = 4,
 ) -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
@@ -99,6 +100,7 @@ def train(
         pairs_dir / "target",
         batch_size=batch_size,
         shuffle=True,
+        num_workers=num_workers,
     )
     _batch0 = next(iter(loader))
     x0, y0 = _batch0[0], _batch0[1]
@@ -106,6 +108,7 @@ def train(
     print(
         f"device={device} in={in_ch} out={out_ch} "
         f"batches={len(loader)} n={len(loader.dataset)} "
+        f"num_workers={num_workers} "
         f"start_epoch={start_epoch} +{epochs} "
         f"beta={beta} kl_anneal={kl_anneal_epochs}"
     )
@@ -202,6 +205,12 @@ def main() -> None:
     p.add_argument("--epochs", type=int, default=20)
     p.add_argument("--start-epoch", type=int, default=0)
     p.add_argument("--batch-size", type=int, default=4)
+    p.add_argument(
+        "--num-workers",
+        type=int,
+        default=4,
+        help="DataLoader workers（Windows 可。不安定なら 0）",
+    )
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--pos-weight", type=float, default=20.0)
     p.add_argument("--latent-dim", type=int, default=16)
@@ -225,6 +234,7 @@ def main() -> None:
         kl_anneal_epochs=args.kl_anneal_epochs,
         resume=args.resume,
         mirror_ckpt_dir=args.mirror_ckpt_dir,
+        num_workers=args.num_workers,
     )
 
 
